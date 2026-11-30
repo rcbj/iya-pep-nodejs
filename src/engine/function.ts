@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import type { Expr } from './expr.ts';
-import { compileXsd } from './xsd-regex.ts';
+import { compileXsd, type XsdRegex } from './xsd-regex.ts';
 import {
   type TypeName,
   type Value,
@@ -77,7 +77,7 @@ export class Bag {
   }
 }
 
-export type Pattern = { k: 'dynamic' } | { k: 'ready'; re: RegExp } | { k: 'invalid' };
+export type Pattern = { k: 'dynamic' } | { k: 'ready'; re: XsdRegex } | { k: 'invalid' };
 export type Cmp = 'gt' | 'ge' | 'lt' | 'le';
 export type Arith = 'add' | 'subtract' | 'multiply';
 export type TextTest = 'contains' | 'startsWith' | 'endsWith';

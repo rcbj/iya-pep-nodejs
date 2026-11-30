@@ -100,8 +100,27 @@ export class Client {
       servername: parsed.hostname,
     };
     if (this.ca) options.ca = this.ca;
+    // `timeout` above is the socket's idle timeout: it fires only after that
+    // long with nothing received, so a server that drips a byte at a time
+    // would hold the request, and the decision waiting on it, for ever. The
+    // signal is the overall deadline, connection to last byte, as the Rust
+    // package's request timeout is.
+    const deadline = AbortSignal.timeout(this.timeoutMs);
+    options.signal = deadline;
     return new Promise((resolve, reject) => {
+      let response: http.IncomingMessage | undefined;
+      const late = (): void => {
+        response?.destroy();
+        reject(new PepError('transport', `${url}: no complete answer within ${this.timeoutMs} ms`));
+      };
+      if (deadline.aborted) {
+        late();
+        return;
+      }
+      deadline.addEventListener('abort', late, { once: true });
+      const done = (): void => deadline.removeEventListener('abort', late);
       const req = lib.request(options, (res) => {
+        response = res;
         const chunks: Buffer[] = [];
         let size = 0;
         let failed = false;
@@ -110,6 +129,7 @@ export class Client {
           size += chunk.length;
           if (size > MAX_BODY) {
             failed = true;
+            done();
             res.destroy();
             reject(new PepError('transport', `${url} answered more than ${MAX_BODY} bytes`));
             return;
@@ -117,6 +137,7 @@ export class Client {
           chunks.push(chunk);
         });
         res.on('end', () => {
+          done();
           if (failed) return;
           const answer = new Answer();
           answer.status = res.statusCode ?? 0;
@@ -128,11 +149,19 @@ export class Client {
           resolve(answer);
         });
         res.on('error', (error) => {
+          done();
           if (!failed) reject(new PepError('transport', `${url}: ${error.message}`));
         });
       });
       req.on('timeout', () => req.destroy(new Error('timeout')));
-      req.on('error', (error) => reject(new PepError('transport', `${url}: ${error.message}`)));
+      req.on('error', (error) => {
+        if (deadline.aborted) {
+          late();
+          return;
+        }
+        done();
+        reject(new PepError('transport', `${url}: ${error.message}`));
+      });
       if (payload) req.end(payload);
       else req.end();
     });

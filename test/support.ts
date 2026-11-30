@@ -80,6 +80,8 @@ export interface Script {
   obligationsProfile: boolean;
   pipAnswer: string;
   registerStatus: number;
+  /** How long the stub waits before answering a registration. */
+  registerDelayMs: number;
 }
 
 export function defaultScript(): Script {
@@ -97,6 +99,7 @@ export function defaultScript(): Script {
     obligationsProfile: false,
     pipAnswer: '',
     registerStatus: 201,
+    registerDelayMs: 0,
   };
 }
 
@@ -139,9 +142,13 @@ export class Stub {
         }, () => nonceAsked, (value) => {
           nonceAsked = value;
         });
-        for (const [name, value] of answered.headers) res.setHeader(name, value);
-        res.statusCode = answered.status;
-        res.end(answered.body);
+        const send = (): void => {
+          for (const [name, value] of answered.headers) res.setHeader(name, value);
+          res.statusCode = answered.status;
+          res.end(answered.body);
+        };
+        if (path.endsWith('/xacml/pep/register') && script.registerDelayMs > 0) setTimeout(send, script.registerDelayMs);
+        else send();
       });
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

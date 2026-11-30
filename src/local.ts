@@ -279,9 +279,12 @@ export async function decideLocal(
   try {
     mapped = mapEvaluation(body, held.catalogue, trusted);
   } catch (error) {
+    // Only an AuthZEN refusal of the request is a Deny. Anything else is a
+    // fault in the PEP, and a fault is `Unavailable`: `Pep.decide()` turns
+    // the rethrown error into one, as the Rust package does.
     const why = asRefusal(error);
-    const message = why ? `the evaluation was refused (${why.code}): ${why.message}` : 'the evaluation was refused';
-    return { decision: Decision.deny(message), outcome: undefined };
+    if (!why) throw error;
+    return { decision: Decision.deny(`the evaluation was refused (${why.code}): ${why.message}`), outcome: undefined };
   }
   const pip = await resolveSubject(credential, serviceBase, held, mapped.request, subjectId, applicationSubject);
   const response = held.policies.evaluate(mapped.request, nowSeconds, pip);
