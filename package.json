@@ -1,0 +1,11 @@
+{
+  "name": "iya-pep",
+  "version": "0.1.0",
+  "description": "The iya-sts remote Policy Enforcement Point, embedded in a Node.js application.",
+  "license": "MIT",
+  "author": "Iya CyberSecurity Solutions, LLC",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}
