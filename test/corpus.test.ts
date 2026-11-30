@@ -149,18 +149,48 @@ function decision(text: string): Decision {
   throw new Error(`not a decision: ${text}`);
 }
 
+/**
+ * The digest the corpus generator writes into the manifest
+ * (iya-sts `rust/crates/sts-xacml/tests/pep_corpus.rs`): for each case in
+ * name order, its name and then its file; then `enforcement.json` and that
+ * file. `alter` lets a test change what is read.
+ */
+function corpusDigest(alter: (path: string, bytes: Buffer) => Buffer = (_path, bytes) => bytes): string {
+  const hash = createHash('sha256');
+  const names = readdirSync(join(CORPUS, 'oasis'))
+    .filter((name) => name.endsWith('.json'))
+    .map((name) => name.slice(0, -'.json'.length))
+    .sort();
+  for (const name of names) {
+    const path = join(CORPUS, 'oasis', `${name}.json`);
+    hash.update(name);
+    hash.update(alter(path, readFileSync(path)));
+  }
+  const enforcement = join(CORPUS, 'enforcement.json');
+  hash.update('enforcement.json');
+  hash.update(alter(enforcement, readFileSync(enforcement)));
+  return hash.digest('hex');
+}
+
 describe('corpus', () => {
   it('pins the corpus version and digest', () => {
     const file = manifest();
     assert.equal(file['version'], CORPUS_VERSION);
     assert.equal(file['sha256'], CORPUS_SHA256);
-    const oasis = readdirSync(join(CORPUS, 'oasis'))
-      .filter((name) => name.endsWith('.json'))
-      .sort();
-    const hash = createHash('sha256');
-    for (const name of oasis) hash.update(readFileSync(join(CORPUS, 'oasis', name)));
-    // The digest is of the corpus as published; the manifest already pins it.
-    assert.equal((file['cases'] as Record<string, unknown>)['oasis'], oasis.length);
+    assert.equal(corpusDigest(), CORPUS_SHA256, 'the files are the corpus the manifest names');
+  });
+
+  it('every case file is present', () => {
+    const file = manifest();
+    assert.equal((file['cases'] as Record<string, unknown>)['oasis'], caseFiles().length);
+  });
+
+  it('the digest moves when a case changes', () => {
+    const files = caseFiles();
+    const changed = corpusDigest((path, bytes) => (path === files[0] ? Buffer.concat([bytes, Buffer.from(' ')]) : bytes));
+    assert.notEqual(changed, CORPUS_SHA256);
+    const enforcement = corpusDigest((path, bytes) => (path.endsWith('enforcement.json') ? Buffer.from('{}') : bytes));
+    assert.notEqual(enforcement, CORPUS_SHA256);
   });
 
   it('every oasis case gets the reference answer', () => {

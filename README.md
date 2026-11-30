@@ -46,7 +46,27 @@ The key is certified, and the PEP bound to its application, with iya-sts's `issu
 
 ## Configuration
 
-`fromJson` reads a library's `pep` section. Members and defaults match the Java and Rust packages: `name` and `assertionKey` are required, `mode` defaults to `local`, `clientId` defaults to `sts-remote-pep`, `pollIntervalMs` 15000, `fallbackPollMs` 300000, `heartbeatIntervalMs` 30000, `decisionRecords` true, `permitCacheMs` 0, `signals` false, `timeoutMs` 10000. An unknown member is refused. `pdpUrl` and `application` may be supplied as defaults by the host.
+`fromJson(section, defaultPdpUrl, defaultApplication)` reads a library's `pep` section; `pepConfig()` builds the same object in code. The members, defaults and checks match the Rust package's. An unknown member is refused, and so is a value of the wrong type.
+
+| Member | Default | What it is, and what is refused |
+|---|---|---|
+| `name` | required | The PEP's name: its service account's username, and the self-assertion's `iss` and `sub`. 1 to 128 characters of `[A-Za-z0-9._-]`. |
+| `mode` | `local` | `local` or `central`. |
+| `assertionKey` | required | The path of the PEP's private key, PEM: EC P-256, or RSA of 2048 bits or more. |
+| `clientId` | `sts-remote-pep` | The client the self-assertion is presented through. Not empty. |
+| `pdpUrl` | the host's | The service, with `/realm/<id>` for a realm. An `http` or `https` URL with a host and no query or fragment; a bare `?` or `#` is refused too. |
+| `application` | the host's | The application the PEP is bound to. Not empty. |
+| `pollIntervalMs` | `15000` | `local` without a signal stream: how often the policy is pulled. 1000 to 86400000. |
+| `fallbackPollMs` | `300000` | `local` with a signal stream: the pull in case an event is lost. 1000 to 86400000. |
+| `heartbeatIntervalMs` | `30000` | How often the PEP reports to the service. 1000 to 86400000. |
+| `decisionRecords` | `true` | Send each local decision's record to the service's audit log. |
+| `permitCacheMs` | `0` (off) | `central` only: how long a Permit is reused. At most 60000; refused in `local` mode. |
+| `signals` | `false` | The host library hands over `pep-policies-changed` events (`onPolicyEvent`). |
+| `supportedObligations` | `[]` | The obligation types the host discharges, sent as `context.supported_obligations`. Strings. |
+| `tlsCa` | `""` | PEM trust anchors for the service's TLS, added to the system's. |
+| `timeoutMs` | `10000` | The deadline for a whole request to the service, not an idle timeout. 100 to 86400000. |
+
+A legal `0` stays `0`. A configuration that fails these checks is a `PepError` with code `config`, thrown by `fromJson`, `validate` and `create`.
 
 ## Tests
 
@@ -55,6 +75,20 @@ docker build --target test .
 ```
 
 Do not run the suite on the host. The tests run on Node 24. The image is `node:24.22.1-alpine`. This is a server library; it does not run in a browser.
+
+What the suite holds, against stub services in process (no network beyond loopback):
+
+- **`corpus`**: the engine gives the reference answer, decision, obligations and advice, on every one of the 449 OASIS conformance cases in `src/test/resources/corpus/` (none skipped). The test computes the corpus digest as the generator does and compares it with the manifest and the pinned version and digest, so a changed or missing case file fails.
+- **`enforcement`**: every row of the corpus's `enforcement.json` (XACML section 7.2) is enforced deny-biased, and only a processing or syntax error is a fault.
+- **`authzen cases`**: the shared AuthZEN table (`src/test/resources/authzen/`), section by section: every catalogue, request and obligation case passes, counted against the section's total, and a malformed case fails rather than being passed over. The step-up shape, the request the container builds, and a pulled catalogue with its fine-grained authorization facts.
+- **`xsd-regex`**: patterns are anchored; `\d`, `\w` and `\s` are Unicode, as in Rust; class subtraction, backreferences and lookaround are refused (Indeterminate); a pathological pattern matches in linear time.
+- **`config`**: defaults, unknown members, and every refused value, including a `pdpUrl` with an empty query or fragment.
+- **`engine`**: designators found through references, conditions, variables and obligations; compile errors; a missing must-be-present attribute; nesting bounds.
+- **`local`**: nothing is permitted before the first pull; decisions in process and their records; claims through the catalogue; the PIP; conditional pulls; the signal nudge, polling and the stale heartbeat; a set that does not compile keeps the one held; the status.
+- **`central`**: the DPoP-bound self-assertion per audience with its nonce retries, the evaluation, registration and heartbeat, key rotation, and the Permit cache dropped by a failure.
+- **`faults`**: a dripping server is cut off at `timeoutMs` and is `Unavailable`; a fault while mapping an evaluation is never a Deny, and a refusal still is.
+- **`lifecycle`**: a `stop` during `start`, concurrent starts, and a start after a stop run exactly one loop.
+- **`tls`**: `tlsCa` takes one or more real trust anchors, and what is not a certificate is refused before anything is dialled.
 
 ## License
 

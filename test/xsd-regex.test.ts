@@ -91,6 +91,51 @@ describe('xsd-regex', () => {
     assert.deepEqual(JSON.parse(run.stdout), ['NotApplicable', 'Permit']);
   });
 
+  it('\\d, \\w and \\s are Unicode, as the Rust regex crate has them', () => {
+    const digit = compileXsd('\\d+')!;
+    assert.ok(digit.test('42'));
+    assert.ok(digit.test('\u0663\u0664'), 'Arabic-Indic digits are \\p{Nd}');
+    assert.ok(digit.test('\u096A'), 'a Devanagari digit is \\p{Nd}');
+    assert.ok(!digit.test('\u00B2'), 'a superscript two is No, not Nd');
+    assert.ok(!compileXsd('\\D')!.test('\u0663'));
+    assert.ok(compileXsd('\\D')!.test('x'));
+    const word = compileXsd('\\w+')!;
+    for (const value of ['abc_9', '\u00E9t\u00E9', '\u0416\u0438\u0437\u043D\u044C', '\u65E5\u672C', 'e\u0301', '\u2167', '\u200C', '\u24B6', '\u{1D400}']) {
+      assert.ok(word.test(value), `\\w matches ${JSON.stringify(value)}`);
+    }
+    for (const value of ['-', ' ', '!', '\u00A0', '\u{1F600}']) {
+      assert.ok(!word.test(value), `\\w does not match ${JSON.stringify(value)}`);
+    }
+    assert.ok(compileXsd('\\W')!.test('-'));
+    assert.ok(!compileXsd('\\W')!.test('\u00E9'));
+    const space = compileXsd('\\s')!;
+    for (const value of [' ', '\t', '\n', '\r', '\u000B', '\f', '\u0085', '\u00A0', '\u1680', '\u2003', '\u2028', '\u202F', '\u3000']) {
+      assert.ok(space.test(value), `\\s matches U+${value.codePointAt(0)!.toString(16)}`);
+    }
+    assert.ok(!space.test('\u200B'), 'a zero-width space is not White_Space');
+    assert.ok(!compileXsd('\\S')!.test('\u3000'));
+    assert.ok(compileXsd('\\S')!.test('x'));
+  });
+
+  it('escapes inside a character class are its members', () => {
+    assert.ok(compileXsd('[\\d-]+')!.test('\u0663-1'));
+    assert.ok(compileXsd('[\\w.]+')!.test('\u00E9.a'));
+    assert.ok(compileXsd('[^\\s]+')!.test('ab'));
+    assert.ok(!compileXsd('[^\\s]+')!.test('a\u3000b'));
+    assert.ok(compileXsd('[\\i][\\c]*')!.test('x-1'));
+    assert.ok(!compileXsd('[\\i]')!.test('1'));
+    assert.ok(compileXsd('[]a]')!.test(']'), 'a ] first in a class is a member');
+    for (const pattern of ['[\\W]', '[\\S]', '[\\I]', '[\\C]']) {
+      assert.equal(compileXsd(pattern), undefined, `${pattern} cannot be a union, so it is refused`);
+    }
+  });
+
+  it('a Unicode digit decides a policy as Rust decides it', () => {
+    const policies = matching('\\d{3}');
+    assert.equal(policies.evaluate(subject('\u0661\u0662\u0663'), 0, NoResolver).decision, 'Permit');
+    assert.equal(policies.evaluate(subject('12a'), 0, NoResolver).decision, 'NotApplicable');
+  });
+
   it('a refused pattern in a policy is Indeterminate', () => {
     const response = matching('(a)\\1').evaluate(subject('aa'), 0, NoResolver);
     assert.equal(response.decision, 'Indeterminate');

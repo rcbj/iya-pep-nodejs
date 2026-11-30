@@ -59,96 +59,158 @@ function mappedOf(request: Request): Json {
   );
 }
 
+type Case = { [key: string]: Json };
+
+/** A section of the table: an array of objects, or a failure naming the malformed entry. */
+function section(name: string, failures: string[], table: Case = TABLE): Case[] {
+  const list = table[name];
+  if (!Array.isArray(list)) {
+    failures.push(`${name}: not an array`);
+    return [];
+  }
+  const cases: Case[] = [];
+  list.forEach((entry, index) => {
+    if (isObject(entry)) cases.push(entry);
+    else failures.push(`${name}[${index}]: malformed case ${JSON.stringify(entry)}`);
+  });
+  return cases;
+}
+
+function total(name: string): number {
+  const list = TABLE[name];
+  return Array.isArray(list) ? list.length : 0;
+}
+
+function runCatalogue(failures: string[]): number {
+  let passed = 0;
+  for (const caseFile of section('catalogue', failures)) {
+    let got = '';
+    try {
+      readRow(caseFile['value'] ?? null);
+    } catch (error) {
+      got = asRefusal(error)?.code ?? 'throw';
+    }
+    const want = typeof caseFile['code'] === 'string' ? caseFile['code'] : '';
+    if (got === want) passed += 1;
+    else failures.push(`catalogue ${what(caseFile)}: code ${got}, want ${want}`);
+  }
+  return passed;
+}
+
+function runRequests(failures: string[]): number {
+  const rows = (Array.isArray(TABLE['rows']) ? TABLE['rows'] : []).map((value) => readRow(value));
+  const catalogue: Catalogue = { rows, obligationsProfile: false, fgaApplications: [] };
+  let passed = 0;
+  for (const caseFile of section('requests', failures)) {
+    const before = failures.length;
+    let mapped;
+    let refusal;
+    try {
+      mapped = mapEvaluation(caseFile['body'] ?? null, catalogue, trusted());
+    } catch (error) {
+      refusal = asRefusal(error);
+      if (!refusal) failures.push(`request ${what(caseFile)}: ${error}`);
+    }
+    const want = typeof caseFile['code'] === 'string' ? caseFile['code'] : '';
+    if (mapped && want.length > 0) failures.push(`request ${what(caseFile)}: accepted, want ${want}`);
+    if (refusal && refusal.code !== want) failures.push(`request ${what(caseFile)}: code ${refusal.code}, want ${want} (${refusal.message})`);
+    else if (refusal && refusal.status !== 400) failures.push(`request ${what(caseFile)}: status ${refusal.status}, want 400`);
+    if (mapped && caseFile['supplied'] !== undefined && JSON.stringify(suppliedOf(mapped.request)) !== JSON.stringify(caseFile['supplied'])) {
+      failures.push(`request ${what(caseFile)}: supplied ${JSON.stringify(suppliedOf(mapped.request))}, want ${JSON.stringify(caseFile['supplied'])}`);
+    }
+    if (mapped && caseFile['attributes'] !== undefined && JSON.stringify(mappedOf(mapped.request)) !== JSON.stringify(caseFile['attributes'])) {
+      failures.push(`request ${what(caseFile)}: attributes ${JSON.stringify(mappedOf(mapped.request))}, want ${JSON.stringify(caseFile['attributes'])}`);
+    }
+    if (failures.length === before) passed += 1;
+  }
+  return passed;
+}
+
+function runObligations(failures: string[]): number {
+  let passed = 0;
+  for (const caseFile of section('obligations', failures)) {
+    const said = caseFile['answer'];
+    const expect = caseFile['expect'];
+    const rawSupported = caseFile['supported'];
+    const supportedOk =
+      rawSupported === null || (Array.isArray(rawSupported) && rawSupported.every((item) => typeof item === 'string'));
+    if (!isObject(said) || !isObject(expect) || !supportedOk) {
+      failures.push(`obligations ${what(caseFile)}: malformed case (answer, expect and supported)`);
+      continue;
+    }
+    const text = typeof said['decision'] === 'string' ? said['decision'] : '';
+    const decision = text === 'Permit' || text === 'Deny' || text === 'NotApplicable' ? text : 'Indeterminate';
+    const response: Response = {
+      decision,
+      obligations: Array.isArray(said['obligations'])
+        ? said['obligations'].map((one) => ({
+            id: isObject(one) && typeof one['id'] === 'string' ? one['id'] : '',
+            assignments: isObject(one) && Array.isArray(one['assignments'])
+              ? one['assignments'].map((assignment) => ({
+                  attributeId: isObject(assignment) && typeof assignment['attributeId'] === 'string' ? assignment['attributeId'] : '',
+                  category: undefined,
+                  issuer: undefined,
+                  dataType: STRING,
+                  value: isObject(assignment) && typeof assignment['value'] === 'string' ? assignment['value'] : '',
+                }))
+              : [],
+          }))
+        : [],
+      advice: [],
+      statusCode: STATUS_OK,
+    };
+    const supported = Array.isArray(rawSupported) ? (rawSupported as string[]) : undefined;
+    const got = outcome(response, supported, caseFile['profile'] === true);
+    const handed = got.handed.map((item) => item.kind);
+    const wantHanded = Array.isArray(expect['handed']) ? expect['handed'].filter((item): item is string => typeof item === 'string') : [];
+    const wrong: string[] = [];
+    if (got.decision !== expect['decision']) wrong.push(`decision ${got.decision}, want ${String(expect['decision'])}`);
+    if (JSON.stringify(handed) !== JSON.stringify(wantHanded)) wrong.push(`handed ${JSON.stringify(handed)}, want ${JSON.stringify(wantHanded)}`);
+    if (got.obligationProblems.length !== expect['problems']) wrong.push(`${got.obligationProblems.length} problem(s), want ${String(expect['problems'])}`);
+    got.handed.forEach((item, index) => {
+      const obligation = item.obligation;
+      const shaped =
+        isObject(obligation) &&
+        obligation['id'] === `obligation-${index + 1}` &&
+        obligation['type'] === item.kind &&
+        isObject(obligation['properties']);
+      if (!shaped) wrong.push(`handed object ${JSON.stringify(obligation)} is not {id, type, properties}`);
+    });
+    if (wrong.length === 0) passed += 1;
+    else failures.push(`obligations ${what(caseFile)}: ${wrong.join('; ')}`);
+  }
+  return passed;
+}
+
 describe('authzen cases', () => {
-  it('agrees with the shared table', () => {
+  // The Rust package's `agrees_with_the_shared_authzen_table`: every case of
+  // every section passes, counted per section, and a malformed case fails.
+  it('agrees with the shared table', (t) => {
     const failures: string[] = [];
-    const catalogueCases = TABLE['catalogue'];
-    assert.ok(Array.isArray(catalogueCases));
-    for (const caseFile of catalogueCases) {
-      if (!isObject(caseFile)) continue;
-      let got = '';
-      try {
-        readRow(caseFile['value'] ?? null);
-      } catch (error) {
-        got = asRefusal(error)?.code ?? 'throw';
-      }
-      const want = typeof caseFile['code'] === 'string' ? caseFile['code'] : '';
-      if (got !== want) failures.push(`catalogue ${what(caseFile)}: code ${got}, want ${want}`);
-    }
-    const rows = (Array.isArray(TABLE['rows']) ? TABLE['rows'] : []).map((value) => readRow(value));
-    const catalogue: Catalogue = { rows, obligationsProfile: false, fgaApplications: [] };
-    const requests = TABLE['requests'];
-    assert.ok(Array.isArray(requests));
-    for (const caseFile of requests) {
-      if (!isObject(caseFile)) continue;
-      const before = failures.length;
-      let mapped;
-      let refusal;
-      try {
-        mapped = mapEvaluation(caseFile['body'] ?? null, catalogue, trusted());
-      } catch (error) {
-        refusal = asRefusal(error);
-        if (!refusal) failures.push(`request ${what(caseFile)}: ${error}`);
-      }
-      const want = typeof caseFile['code'] === 'string' ? caseFile['code'] : '';
-      if (mapped && want.length > 0) failures.push(`request ${what(caseFile)}: accepted, want ${want}`);
-      if (refusal && refusal.code !== want) failures.push(`request ${what(caseFile)}: code ${refusal.code}, want ${want} (${refusal.message})`);
-      if (refusal && refusal.status !== 400) failures.push(`request ${what(caseFile)}: status ${refusal.status}, want 400`);
-      if (mapped && caseFile['supplied'] !== undefined && JSON.stringify(suppliedOf(mapped.request)) !== JSON.stringify(caseFile['supplied'])) {
-        failures.push(`request ${what(caseFile)}: supplied ${JSON.stringify(suppliedOf(mapped.request))}, want ${JSON.stringify(caseFile['supplied'])}`);
-      }
-      if (mapped && caseFile['attributes'] !== undefined && JSON.stringify(mappedOf(mapped.request)) !== JSON.stringify(caseFile['attributes'])) {
-        failures.push(`request ${what(caseFile)}: attributes ${JSON.stringify(mappedOf(mapped.request))}, want ${JSON.stringify(caseFile['attributes'])}`);
-      }
-      void before;
-    }
-    const obligations = TABLE['obligations'];
-    assert.ok(Array.isArray(obligations));
-    for (const caseFile of obligations) {
-      if (!isObject(caseFile) || !isObject(caseFile['answer']) || !isObject(caseFile['expect'])) continue;
-      const said = caseFile['answer'];
-      const text = typeof said['decision'] === 'string' ? said['decision'] : '';
-      const decision = text === 'Permit' || text === 'Deny' || text === 'NotApplicable' ? text : 'Indeterminate';
-      const response: Response = {
-        decision,
-        obligations: Array.isArray(said['obligations'])
-          ? said['obligations'].map((one) => ({
-              id: isObject(one) && typeof one['id'] === 'string' ? one['id'] : '',
-              assignments: isObject(one) && Array.isArray(one['assignments'])
-                ? one['assignments'].map((assignment) => ({
-                    attributeId: isObject(assignment) && typeof assignment['attributeId'] === 'string' ? assignment['attributeId'] : '',
-                    category: undefined,
-                    issuer: undefined,
-                    dataType: STRING,
-                    value: isObject(assignment) && typeof assignment['value'] === 'string' ? assignment['value'] : '',
-                  }))
-                : [],
-            }))
-          : [],
-        advice: [],
-        statusCode: STATUS_OK,
-      };
-      const supported = Array.isArray(caseFile['supported']) ? caseFile['supported'].filter((item): item is string => typeof item === 'string') : undefined;
-      const got = outcome(response, caseFile['supported'] === null ? undefined : supported, caseFile['profile'] === true);
-      const expect = caseFile['expect'];
-      const handed = got.handed.map((item) => item.kind);
-      const wantHanded = Array.isArray(expect['handed']) ? expect['handed'].filter((item): item is string => typeof item === 'string') : [];
-      const wrong: string[] = [];
-      if (got.decision !== expect['decision']) wrong.push(`decision ${got.decision}, want ${String(expect['decision'])}`);
-      if (JSON.stringify(handed) !== JSON.stringify(wantHanded)) wrong.push(`handed ${JSON.stringify(handed)}, want ${JSON.stringify(wantHanded)}`);
-      if (got.obligationProblems.length !== expect['problems']) wrong.push(`${got.obligationProblems.length} problem(s), want ${String(expect['problems'])}`);
-      got.handed.forEach((item, index) => {
-        const obligation = item.obligation;
-        const shaped =
-          isObject(obligation) &&
-          obligation['id'] === `obligation-${index + 1}` &&
-          obligation['type'] === item.kind &&
-          isObject(obligation['properties']);
-        if (!shaped) wrong.push(`handed object ${JSON.stringify(obligation)} is not {id, type, properties}`);
-      });
-      if (wrong.length > 0) failures.push(`obligations ${what(caseFile)}: ${wrong.join('; ')}`);
+    const counts = {
+      catalogue: [runCatalogue(failures), total('catalogue')],
+      requests: [runRequests(failures), total('requests')],
+      obligations: [runObligations(failures), total('obligations')],
+    };
+    t.diagnostic(
+      `authzen_cases: ${Object.entries(counts)
+        .map(([name, [passed, all]]) => `${name} ${passed}/${all}`)
+        .join(', ')}; binding skipped (token exchange)`,
+    );
+    for (const [name, [passed, all]] of Object.entries(counts)) {
+      assert.ok(all! > 0, `the ${name} section has cases`);
+      assert.equal(passed, all, `${name}: ${passed} of ${all} passed\n${failures.slice(0, 30).join('\n')}`);
     }
     assert.equal(failures.length, 0, failures.slice(0, 30).join('\n'));
+  });
+
+  it('a malformed case is a failure, not passed over', () => {
+    const failures: string[] = [];
+    const cases = section('catalogue', failures, { catalogue: [{ what: 'ok' }, 7, null] });
+    assert.equal(cases.length, 1);
+    assert.equal(failures.length, 2);
+    section('requests', failures, {});
+    assert.match(failures.at(-1) ?? '', /requests: not an array/);
   });
 
   it('hands a step-up in the service shape', () => {

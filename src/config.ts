@@ -180,8 +180,10 @@ export function validate(config: PepConfig): void {
   if (
     (url.protocol !== 'https:' && url.protocol !== 'http:') ||
     url.hostname.length === 0 ||
-    url.search.length > 0 ||
-    url.hash.length > 0
+    // `search` and `hash` are empty for a bare `?` or `#`, which the
+    // serialised URL keeps; Rust's `url` crate reports both as present.
+    url.href.includes('?') ||
+    url.href.includes('#')
   ) {
     badConfig(`pep.pdpUrl "${config.pdpUrl}" is not an http(s) URL without a query`);
   }
