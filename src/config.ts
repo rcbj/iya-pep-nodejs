@@ -14,6 +14,10 @@ export const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 export const DEFAULT_TIMEOUT_MS = 10_000;
 /** The longest a cached Permit may live (`central`). */
 export const MAX_PERMIT_CACHE_MS = 60_000;
+/** The most Permits `central` mode keeps, by default. */
+export const DEFAULT_PERMIT_CACHE_MAX_ENTRIES = 10_000;
+/** The largest `permitCacheMaxEntries` accepted. */
+export const MAX_PERMIT_CACHE_MAX_ENTRIES = 1_000_000;
 
 /** Who decides. `local` is the default. */
 export type Mode = 'central' | 'local';
@@ -30,6 +34,7 @@ const KNOWN = [
   'heartbeatIntervalMs',
   'decisionRecords',
   'permitCacheMs',
+  'permitCacheMaxEntries',
   'signals',
   'supportedObligations',
   'tlsCa',
@@ -55,6 +60,11 @@ export interface PepConfig {
   decisionRecords: boolean;
   /** `central` only: how long a Permit is reused. 0, the default, is off. */
   permitCacheMs: number;
+  /**
+   * `central` only: the most Permits kept, from 1 to 1000000. Past it, the
+   * least recently used goes.
+   */
+  permitCacheMaxEntries: number;
   /** The host library hands over `pep-policies-changed` events. */
   signals: boolean;
   /** Obligation types the host discharges, sent as `context.supported_obligations`. */
@@ -84,6 +94,7 @@ export function pepConfig(
     heartbeatIntervalMs: DEFAULT_HEARTBEAT_INTERVAL_MS,
     decisionRecords: true,
     permitCacheMs: 0,
+    permitCacheMaxEntries: DEFAULT_PERMIT_CACHE_MAX_ENTRIES,
     signals: false,
     supportedObligations: [],
     tlsCa: '',
@@ -147,6 +158,7 @@ export function fromJson(section: Json, defaultPdpUrl: string, defaultApplicatio
     heartbeatIntervalMs: number(map, 'heartbeatIntervalMs', DEFAULT_HEARTBEAT_INTERVAL_MS),
     decisionRecords: flag(map, 'decisionRecords', true),
     permitCacheMs: number(map, 'permitCacheMs', 0),
+    permitCacheMaxEntries: number(map, 'permitCacheMaxEntries', DEFAULT_PERMIT_CACHE_MAX_ENTRIES),
     signals: flag(map, 'signals', false),
     supportedObligations,
     tlsCa: text(map, 'tlsCa', ''),
@@ -199,6 +211,13 @@ export function validate(config: PepConfig): void {
   }
   if (config.permitCacheMs > MAX_PERMIT_CACHE_MS) {
     badConfig(`pep.permitCacheMs must be at most ${MAX_PERMIT_CACHE_MS}`);
+  }
+  if (
+    !Number.isInteger(config.permitCacheMaxEntries) ||
+    config.permitCacheMaxEntries < 1 ||
+    config.permitCacheMaxEntries > MAX_PERMIT_CACHE_MAX_ENTRIES
+  ) {
+    badConfig(`pep.permitCacheMaxEntries must be from 1 to ${MAX_PERMIT_CACHE_MAX_ENTRIES}`);
   }
   if (config.permitCacheMs > 0 && config.mode === 'local') {
     badConfig('pep.permitCacheMs is for central mode; a local PEP decides in process');

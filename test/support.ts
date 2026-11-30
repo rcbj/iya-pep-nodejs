@@ -82,6 +82,13 @@ export interface Script {
   registerStatus: number;
   /** How long the stub waits before answering a registration. */
   registerDelayMs: number;
+  /** When set, answers each evaluation in place of `evaluations`. */
+  evaluate: ((seen: Seen) => { status: number; value: Json }) | undefined;
+  /**
+   * When set, called as each request arrives, after its answer is made: a
+   * promise it returns holds the answer back until it settles.
+   */
+  hold: ((seen: Seen) => Promise<void> | undefined) | undefined;
 }
 
 export function defaultScript(): Script {
@@ -100,6 +107,8 @@ export function defaultScript(): Script {
     pipAnswer: '',
     registerStatus: 201,
     registerDelayMs: 0,
+    evaluate: undefined,
+    hold: undefined,
   };
 }
 
@@ -147,7 +156,9 @@ export class Stub {
           res.statusCode = answered.status;
           res.end(answered.body);
         };
-        if (path.endsWith('/xacml/pep/register') && script.registerDelayMs > 0) setTimeout(send, script.registerDelayMs);
+        const held = script.hold?.(one);
+        if (held) void held.then(send, send);
+        else if (path.endsWith('/xacml/pep/register') && script.registerDelayMs > 0) setTimeout(send, script.registerDelayMs);
         else send();
       });
     });
@@ -252,6 +263,10 @@ function answer(
   }
   if (request.method === 'POST' && path === '/xacml/pip') {
     return { status: 200, body: script.pipAnswer, headers: [['Content-Type', 'application/xml']] };
+  }
+  if (request.method === 'POST' && path === '/access/v1/evaluation' && script.evaluate) {
+    const made = script.evaluate(request);
+    return json(made.status, made.value);
   }
   if (request.method === 'POST' && path === '/access/v1/evaluation') {
     const scripted = script.evaluations.shift() ?? {
