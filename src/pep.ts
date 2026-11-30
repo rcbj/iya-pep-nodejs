@@ -148,6 +148,7 @@ export class Pep {
   private nextHeartbeatAt: number | undefined;
   private lastEventAt: number | undefined;
   private worker: Promise<void> | undefined;
+  private starting: Promise<void> | undefined;
 
   private constructor(config: PepConfig, credential: Credential) {
     this.config = config;
@@ -179,21 +180,46 @@ export class Pep {
    */
   async start(): Promise<void> {
     if (this.worker) return;
+    // A start already under way is the one this call waits for: a second
+    // caller must not register again or start a second loop. The Rust
+    // package holds the worker lock across the first registration and pull
+    // for the same reason.
+    if (this.starting) return this.starting;
     this.stopFlag = false;
     this.startedAt = Date.now();
-    await this.register();
-    await this.pull();
-    this.worker = this.run();
+    const starting = (async (): Promise<void> => {
+      await this.register();
+      await this.pull();
+      this.worker = this.run();
+    })();
+    this.starting = starting;
+    try {
+      await starting;
+    } finally {
+      if (this.starting === starting) this.starting = undefined;
+    }
   }
 
   /** Stops the background work. Queued records are sent once more first. */
   async stop(): Promise<void> {
+    const starting = this.starting;
+    if (starting) {
+      // A stop while `start()` is still registering or pulling waits for it,
+      // so the loop it is about to start is the one stopped here. The flag
+      // is set first: `run()` sees it on its first turn and ends.
+      this.stopFlag = true;
+      try {
+        await starting;
+      } catch {
+        // A failed start left no loop; the check below finds none.
+      }
+    }
     const worker = this.worker;
     if (!worker) return;
     this.stopFlag = true;
     this.notify();
     await worker;
-    this.worker = undefined;
+    if (this.worker === worker) this.worker = undefined;
   }
 
   /** Decides one access. A failure is `Unavailable`, never a thrown PEP error. */
