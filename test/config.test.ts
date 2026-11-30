@@ -43,6 +43,14 @@ describe('config', () => {
     assert.equal(realm(fromJson(section({}), 'https://sts.example', 'a')), '');
   });
 
+  it('permitCacheMaxEntries defaults to 10000 and is refused outside 1 to 1000000', () => {
+    assert.equal(fromJson(section({}), 'https://sts.example', 'app').permitCacheMaxEntries, 10_000);
+    for (const value of [1, 64, 1_000_000]) {
+      assert.equal(fromJson(section({ permitCacheMaxEntries: value }), 'https://sts.example', 'app').permitCacheMaxEntries, value);
+    }
+    for (const value of [0, 1_000_001, -1, 2.5, '100'] as Json[]) refused({ permitCacheMaxEntries: value }, 'pep.permitCacheMaxEntries');
+  });
+
   it('a pdpUrl with a query or a fragment is refused, even an empty one', () => {
     for (const pdpUrl of [
       'https://sts.example/?',

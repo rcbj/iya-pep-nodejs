@@ -36,7 +36,19 @@ pep.onPolicyEvent(eventPayload);
 - **The subject** is a claims map the host library builds from its own sign-in. Only the claims the realm's catalogue declares are sent, because the service refuses an evaluation that names any other.
 - **`decide` never fails, and every failure is a 403.** No policy held yet, a service that cannot be reached or answers badly, an engine fault, or a failure while deciding is `Unavailable`, never a Permit. `Decision.httpStatus()` is 403 for it as for a Deny (200 only for a Permit).
 - **A cached Permit does not outlive an outage.** In `central` mode with `permitCacheMs`, a failed evaluation or a failed heartbeat drops every cached Permit, and none is served until the service answers an evaluation again.
+- **A cached Permit does not outlive a policy change.** `onPolicyEvent` drops every cached Permit, and so does a failure. A decision that was already asking the service when the cache was dropped returns its answer to its own caller but does not cache it, because that answer may have been made under the policy the event replaced.
+- **The Permit cache is bounded.** It is keyed by the whole evaluation (subject, its declared claims, action, resource and context), so one subject's Permit is never another's. It holds at most `permitCacheMaxEntries` Permits: a hit makes an entry the most recently used, and an insert past the limit drops the least recently used. An expired entry is never served; expired entries are dropped at each insert (a few from the least recently used end) and all of them on each tick of the background loop.
 - **Obligations:** a Permit carries only obligations of the types named in `supportedObligations`. Anything else turns the Permit into a Deny.
+
+## Concurrency
+
+One `Pep` is shared by the whole application: create it once and call it from every request handler. Node runs JavaScript on one thread, so there is no data race, but a request handler's `await` lets others run, and the PEP is written for that:
+
+- **`decide()` may be called concurrently**, any number of times, for any subjects. Each call gets the answer for its own subject and access. Concurrent decisions share only the Permit cache, whose key is the whole evaluation.
+- **`onPolicyEvent()` may arrive at any time**, including while decisions are asking the service (see the Permit cache above).
+- **Pulls run one at a time, in the order asked.** A `pullNow()` while the loop is pulling waits for it and then pulls from what it installed, so an older policy or catalogue is never installed over a newer one.
+- **`start()` and `stop()` run one at a time, in the order called**, from anywhere. Two starts register once and run one loop; a stop waits for a start under way and stops the loop it began; a start called during a stop starts again once the stop has finished. The PEP ends in the state of the last call, with at most one loop.
+- **What is per process:** the cache, the token, the counters and the loop belong to one `Pep` in one process. Several processes (a cluster, several containers) each run their own `Pep`; nothing is coordinated between them, so each must be handed the `pep-policies-changed` events itself.
 
 ## The PEP's credential
 
@@ -61,6 +73,7 @@ The key is certified, and the PEP bound to its application, with iya-sts's `issu
 | `heartbeatIntervalMs` | `30000` | How often the PEP reports to the service. 1000 to 86400000. |
 | `decisionRecords` | `true` | Send each local decision's record to the service's audit log. |
 | `permitCacheMs` | `0` (off) | `central` only: how long a Permit is reused. At most 60000; refused in `local` mode. |
+| `permitCacheMaxEntries` | `10000` | `central` only: the most Permits the cache keeps. Past it, the least recently used goes. 1 to 1000000. |
 | `signals` | `false` | The host library hands over `pep-policies-changed` events (`onPolicyEvent`). |
 | `supportedObligations` | `[]` | The obligation types the host discharges, sent as `context.supported_obligations`. Strings. |
 | `tlsCa` | `""` | PEM trust anchors for the service's TLS, added to the system's. |

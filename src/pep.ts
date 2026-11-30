@@ -34,6 +34,9 @@ const KEY_CHECK_INTERVAL_MS = 30_000;
 const TICK_MS = 1_000;
 const REGISTER_RETRY_FIRST_MS = 2_000;
 
+/** At most this many expired entries are dropped by one insert. */
+const SWEEP_ON_INSERT = 8;
+
 /** Whether the host's signal stream can carry `pep-policies-changed`. */
 export type EventStream = 'none' | 'requested' | 'excluded' | 'down';
 
@@ -135,7 +138,25 @@ export class Pep {
   private pullAsked = false;
   private stopFlag = false;
   private wake: (() => void) | undefined;
+  /**
+   * A bounded LRU: a Map iterates in insertion order, so a hit deletes and
+   * re-inserts its entry (most recently used last) and the first key is the
+   * least recently used. Get and put are O(1). Past `permitCacheMaxEntries`
+   * the first goes; an expired entry is dropped when read, a few from the
+   * old end at each insert, and all of them on each tick of the loop.
+   */
   private readonly permits = new Map<string, { at: number; decision: Decision }>();
+  /**
+   * Moves on every clearing of the Permit cache. A decision reads it before
+   * it asks the service and caches its Permit only when it has not moved,
+   * so an answer made under a policy an event has since replaced, and in
+   * flight while the cache was cleared, is never cached after the clearing.
+   */
+  private permitGeneration = 0;
+  /** The pull in flight. Pulls run one at a time, in the order asked. */
+  private pulling: Promise<unknown> = Promise.resolve();
+  /** start() and stop() run one at a time, in the order called. */
+  private lifecycle: Promise<void> = Promise.resolve();
   private serviceFailing = false;
   private subjectRoots: { token: string; roots: Set<string> } = { token: '', roots: new Set() };
   private identity = '';
@@ -148,7 +169,6 @@ export class Pep {
   private nextHeartbeatAt: number | undefined;
   private lastEventAt: number | undefined;
   private worker: Promise<void> | undefined;
-  private starting: Promise<void> | undefined;
 
   private constructor(config: PepConfig, credential: Credential) {
     this.config = config;
@@ -177,49 +197,47 @@ export class Pep {
   /**
    * Starts the background work. The first registration and the first pull
    * are attempted before this resolves.
+   *
+   * `start()` and `stop()` may be called from anywhere, at any time, and run
+   * one at a time in the order they were called: two starts register once
+   * and run one loop, a stop waits for a start under way and stops the loop
+   * it began, and a start called while a stop is under way starts again
+   * once that stop has finished. There is never more than one loop.
    */
-  async start(): Promise<void> {
-    if (this.worker) return;
-    // A start already under way is the one this call waits for: a second
-    // caller must not register again or start a second loop. The Rust
-    // package holds the worker lock across the first registration and pull
-    // for the same reason.
-    if (this.starting) return this.starting;
-    this.stopFlag = false;
-    this.startedAt = Date.now();
-    const starting = (async (): Promise<void> => {
-      await this.register();
-      await this.pull();
-      this.worker = this.run();
-    })();
-    this.starting = starting;
-    try {
-      await starting;
-    } finally {
-      if (this.starting === starting) this.starting = undefined;
-    }
+  start(): Promise<void> {
+    return this.inOrder(() => this.startNow());
   }
 
   /** Stops the background work. Queued records are sent once more first. */
-  async stop(): Promise<void> {
-    const starting = this.starting;
-    if (starting) {
-      // A stop while `start()` is still registering or pulling waits for it,
-      // so the loop it is about to start is the one stopped here. The flag
-      // is set first: `run()` sees it on its first turn and ends.
-      this.stopFlag = true;
-      try {
-        await starting;
-      } catch {
-        // A failed start left no loop; the check below finds none.
-      }
-    }
+  stop(): Promise<void> {
+    return this.inOrder(() => this.stopNow());
+  }
+
+  private inOrder(step: () => Promise<void>): Promise<void> {
+    const run = this.lifecycle.then(step, step);
+    this.lifecycle = run.catch(() => undefined);
+    return run;
+  }
+
+  private async startNow(): Promise<void> {
+    if (this.worker) return;
+    this.stopFlag = false;
+    this.startedAt = Date.now();
+    await this.register();
+    await this.pull();
+    this.worker = this.run();
+  }
+
+  private async stopNow(): Promise<void> {
     const worker = this.worker;
     if (!worker) return;
     this.stopFlag = true;
     this.notify();
-    await worker;
-    if (this.worker === worker) this.worker = undefined;
+    try {
+      await worker;
+    } finally {
+      this.worker = undefined;
+    }
   }
 
   /** Decides one access. A failure is `Unavailable`, never a thrown PEP error. */
@@ -258,7 +276,7 @@ export class Pep {
     }
     this.counters.eventsReceived += 1;
     this.lastEventAt = Date.now();
-    this.permits.clear();
+    this.clearPermits();
     this.pullAsked = true;
     this.notify();
     return true;
@@ -398,8 +416,40 @@ export class Pep {
   private serviceFailed(): void {
     if (this.config.mode === 'central' && this.config.permitCacheMs > 0) {
       this.serviceFailing = true;
-      this.permits.clear();
+      this.clearPermits();
     }
+  }
+
+  private clearPermits(): void {
+    this.permitGeneration += 1;
+    this.permits.clear();
+  }
+
+  /** Drops every cached Permit older than `permitCacheMs`. */
+  private sweepPermits(now: number): void {
+    const cacheFor = this.config.permitCacheMs;
+    for (const [key, entry] of this.permits) {
+      if (now - entry.at >= cacheFor) this.permits.delete(key);
+    }
+  }
+
+  private cachePermit(key: string, decision: Decision): void {
+    const now = Date.now();
+    const cacheFor = this.config.permitCacheMs;
+    this.permits.delete(key);
+    // A few expired entries from the least recently used end, so an idle
+    // PEP without a loop still sheds them, at a bounded cost per insert.
+    for (let dropped = 0; dropped < SWEEP_ON_INSERT; dropped++) {
+      const oldest = this.permits.entries().next();
+      if (oldest.done || now - oldest.value[1].at < cacheFor) break;
+      this.permits.delete(oldest.value[0]);
+    }
+    while (this.permits.size >= this.config.permitCacheMaxEntries) {
+      const oldest = this.permits.keys().next();
+      if (oldest.done) break;
+      this.permits.delete(oldest.value);
+    }
+    this.permits.set(key, { at: now, decision });
   }
 
   /** One heartbeat. Returns whether the service says the PEP is not current. */
@@ -441,7 +491,20 @@ export class Pep {
     return false;
   }
 
-  private async pullResult(): Promise<boolean> {
+  /**
+   * Pulls run one at a time, in the order asked. Two pulls at once (the
+   * loop's and a `pullNow()`) would each start from the token held when it
+   * began, and the one answered first could be the newer: the slower would
+   * then install the older policy over it. In order, the second starts from
+   * what the first installed.
+   */
+  private pullResult(): Promise<boolean> {
+    const run = this.pulling.then(() => this.pullOnce(), () => this.pullOnce());
+    this.pulling = run.catch(() => undefined);
+    return run;
+  }
+
+  private async pullOnce(): Promise<boolean> {
     if (this.config.mode === 'local') {
       const current = this.held;
       const result = await pullHeld(this.credential, this.serviceBase(), this.config.name, current);
@@ -522,6 +585,7 @@ export class Pep {
         nextPull = Date.now() + this.pollPeriod();
         await this.pull();
       }
+      if (this.permits.size > 0) this.sweepPermits(Date.now());
       if (now >= nextRecords) {
         nextRecords = now + RECORDS_INTERVAL_MS;
         await this.shipRecords();
@@ -544,6 +608,7 @@ export class Pep {
   }
 
   private async decideCentral(subject: Subject, item: Access): Promise<Decision> {
+    const generation = this.permitGeneration;
     const roots = this.subjectRoots.roots;
     const body = evaluationBody(declaredOnly(subject, roots), item, this.config.application, this.config.supportedObligations);
     const cacheFor = this.config.permitCacheMs;
@@ -552,6 +617,8 @@ export class Pep {
       const cached = this.permits.get(cacheKey);
       if (cached && Date.now() - cached.at < cacheFor) {
         this.counters.permitCacheHits += 1;
+        this.permits.delete(cacheKey);
+        this.permits.set(cacheKey, cached);
         return cached.decision;
       }
       if (cached) this.permits.delete(cacheKey);
@@ -592,7 +659,12 @@ export class Pep {
       decision = Decision.unavailable(`the service answered ${answer.status} to the evaluation`);
     }
     if (decision.kind !== 'Unavailable') this.serviceFailing = false;
-    if (cacheFor > 0 && decision.isPermit()) this.permits.set(cacheKey, { at: Date.now(), decision });
+    // Only when the cache has not been cleared since this decision began: a
+    // policy event or a failure while the service was being asked means the
+    // answer may have been made under what the clearing replaced.
+    if (cacheFor > 0 && decision.isPermit() && this.permitGeneration === generation) {
+      this.cachePermit(cacheKey, decision);
+    }
     return decision;
   }
 
