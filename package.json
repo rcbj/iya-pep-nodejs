@@ -4,8 +4,41 @@
   "description": "The iya-sts remote Policy Enforcement Point, embedded in a Node.js application.",
   "license": "MIT",
   "author": "Iya CyberSecurity Solutions, LLC",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rcbj/iya-pep-nodejs.git"
+  },
+  "bugs": {
+    "url": "https://github.com/rcbj/iya-pep-nodejs/issues"
+  },
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.test.json --noEmit && node --test --test-concurrency=1 test/*.test.ts",
+    "prepack": "npm run build"
+  },
   "engines": {
     "node": ">=22.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "7.0.2"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
