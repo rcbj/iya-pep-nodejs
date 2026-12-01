@@ -12,7 +12,7 @@ import { Credential } from '../src/credential.ts';
 import type { Subject } from '../src/decision.ts';
 import { Client } from '../src/http.ts';
 import type { Json } from '../src/json.ts';
-import { fetchPull, settle, type Held } from '../src/local.ts';
+import { fetchPull, RESTORE_AGREEMENTS, settle, type Held } from '../src/local.ts';
 import { Pep } from '../src/pep.ts';
 import { APP, headerOf, jsonOf, keyFile, NAME, policyAnswer, revised, sleep, Stub, type Seen } from './support.ts';
 
@@ -141,11 +141,12 @@ describe('policy revisions', { concurrency: 1 }, () => {
     const server = await stub('p5', true, 5);
     const pep = Pep.create(config(server, 'rev-once'));
     await pep.pullNow();
-    for (let i = 0; i < 3; i++) server.script.policyAnswers.push(policyAnswer('p4', [revised(orders(false), 4)], 4));
+    // Fewer than RESTORE_AGREEMENTS, which would adopt it.
+    for (let i = 0; i < RESTORE_AGREEMENTS - 1; i++) {
+      server.script.policyAnswers.push(policyAnswer('p4', [revised(orders(false), 4)], 4));
+    }
     const warned = await warnings(async () => {
-      await pep.pullNow();
-      await pep.pullNow();
-      await pep.pullNow();
+      for (let i = 0; i < RESTORE_AGREEMENTS - 1; i++) await pep.pullNow();
     });
     assert.equal(pep.status().syncToken, 'p5');
     assert.equal(warned.filter((message) => /older policy set/.test(message)).length, 1);
@@ -286,6 +287,168 @@ describe('policy revisions', { concurrency: 1 }, () => {
       await pep.stop();
       await server.close();
     }
+  });
+
+  // -- the service going back: a restore, a memory store restarting --------
+
+  it('a restored lower revision is refused, then adopted after K agreeing answers', async () => {
+    // A database restored from a backup answers an older set under its own
+    // token at every poll. Local mode refuses it RESTORE_AGREEMENTS - 1
+    // times, then takes it: the held set, token and revision are the server's.
+    assert.equal(RESTORE_AGREEMENTS, 3);
+    const server = await stub('p5', true, 5);
+    const pep = Pep.create(config(server, 'rev-restore'));
+    await pep.pullNow();
+    assert.equal(await permitsRead(pep), true);
+    hold(server, 'p2', false, 2);
+    const warned = await warnings(async () => {
+      for (let i = 0; i < RESTORE_AGREEMENTS - 1; i++) {
+        await pep.pullNow();
+        const status = pep.status();
+        assert.equal(status.policyRevision, 5);
+        assert.equal(status.syncToken, 'p5');
+        assert.equal(status.pullFailures, 0);
+        assert.equal(await permitsRead(pep), true);
+      }
+      await pep.pullNow();
+    });
+    const status = pep.status();
+    assert.equal(status.policyRevision, 2);
+    assert.equal(status.syncToken, 'p2');
+    assert.equal(status.lastError, '');
+    assert.equal(await permitsRead(pep), false);
+    assert.equal(warned.filter((message) => /older policy set/.test(message)).length, 1);
+    assert.equal(warned.filter((message) => /went back to policy revision 2/.test(message)).length, 1);
+    // From here the server's numbering is followed as usual.
+    await pep.pullNow();
+    assert.equal(headerOf(server.seen('/xacml/pep/policies').at(-1)!, 'If-None-Match'), '"p2"');
+    hold(server, 'p3', true, 3);
+    await pep.pullNow();
+    assert.equal(pep.status().policyRevision, 3);
+    assert.equal(await permitsRead(pep), true);
+    await server.close();
+  });
+
+  it('the first pull is a full pull and installs whatever revision the server holds', async () => {
+    // A full pull (no sync token sent) is authoritative. This package's only
+    // full pull is the first, so a PEP started against a restored server
+    // holds the restored revision at once.
+    const server = await stub('p2', false, 2);
+    const pep = Pep.create(config(server, 'rev-full'));
+    await pep.pullNow();
+    assert.equal(headerOf(server.seen('/xacml/pep/policies').at(-1)!, 'If-None-Match'), undefined);
+    assert.equal(pep.status().policyRevision, 2);
+    assert.equal(pep.status().syncToken, 'p2');
+    assert.equal(await permitsRead(pep), false);
+    await server.close();
+  });
+
+  it('a single stale answer between newer ones is still refused', async () => {
+    // The race guard holds: answers that go back but do not agree with each
+    // other, or that a newer answer interrupts, never reach the count.
+    const server = await stub('p5', true, 5);
+    const pep = Pep.create(config(server, 'rev-stale'));
+    await pep.pullNow();
+    const three = () => policyAnswer('p3', [revised(orders(false), 3)], 3);
+    const stale = [
+      three(),
+      three(),
+      // A newer answer ends the run.
+      policyAnswer('p7', [revised(orders(true), 7)], 7),
+      three(),
+      three(),
+      // The same revision under another token is another run.
+      policyAnswer('p3b', [revised(orders(false), 3)], 3),
+      three(),
+      // So is another lower revision.
+      policyAnswer('p4', [revised(orders(false), 4)], 4),
+      three(),
+      three(),
+    ];
+    server.script.policyAnswers.push(...stale);
+    await warnings(async () => {
+      for (let i = 0; i < stale.length; i++) {
+        await pep.pullNow();
+        if (i >= 2) {
+          assert.equal(pep.status().policyRevision, 7, `answer ${i}`);
+          assert.equal(pep.status().syncToken, 'p7', `answer ${i}`);
+        }
+        assert.equal(await permitsRead(pep), true, `answer ${i}`);
+      }
+    });
+    await server.close();
+  });
+
+  it('a 304 with a lower Policy-Revision lowers the held one only after K', async () => {
+    // A memory-store server restarted with the same policies: the token is
+    // the same, so every poll is a 304, now at a lower Policy-Revision.
+    const server = await stub('p5', true, 5);
+    const pep = Pep.create(config(server, 'rev-304-lower'));
+    await pep.pullNow();
+    server.script.policyRevision = 2;
+    const warned = await warnings(async () => {
+      for (let i = 0; i < RESTORE_AGREEMENTS - 1; i++) {
+        await pep.pullNow();
+        assert.equal(pep.status().policyRevision, 5);
+      }
+      await pep.pullNow();
+    });
+    assert.equal(pep.status().policyRevision, 2);
+    assert.equal(pep.status().syncToken, 'p5');
+    assert.equal(pep.status().pullsChanged, 1);
+    assert.equal(await permitsRead(pep), true);
+    assert.equal(warned.filter((message) => /304 at policy revision 2/.test(message)).length, 1);
+    assert.equal(warned.filter((message) => /went back to policy revision 2/.test(message)).length, 1);
+    // The documents' old numbers are forgotten with the old numbering: the
+    // next change, at revision 3, is taken whole.
+    hold(server, 'p3', false, 3);
+    await pep.pullNow();
+    assert.equal(pep.status().policyRevision, 3);
+    assert.equal(await permitsRead(pep), false);
+    await server.close();
+  });
+
+  it('a 304 at the held revision ends a run of lower ones', async () => {
+    const server = await stub('p5', true, 5);
+    const pep = Pep.create(config(server, 'rev-304-run'));
+    await pep.pullNow();
+    const lower = { status: 304, value: null, headers: [['ETag', '"p5"'], ['Policy-Revision', '2']] as [string, string][] };
+    const level = { status: 304, value: null, headers: [['ETag', '"p5"'], ['Policy-Revision', '5']] as [string, string][] };
+    server.script.policyAnswers.push(lower, lower, level, lower, lower);
+    await warnings(async () => {
+      for (let i = 0; i < 5; i++) {
+        await pep.pullNow();
+        assert.equal(pep.status().policyRevision, 5, `answer ${i}`);
+      }
+    });
+    await server.close();
+  });
+
+  it('a server numbering only documents is followed back after K agreeing answers', async () => {
+    // Per-document revisions are checked without a top-level one: an older
+    // copy is kept, and the held token with it so the question is asked
+    // again, until RESTORE_AGREEMENTS answers agree that the server went back.
+    const server = await stub('p0', true, undefined);
+    server.script.policyAnswers.push(policyAnswer('p5', [revised(orders(true), 5)], undefined));
+    const pep = Pep.create(config(server, 'rev-documents-back'));
+    await pep.pullNow();
+    assert.equal(pep.status().policyRevision, undefined);
+    assert.equal(await permitsRead(pep), true);
+    for (let i = 0; i < RESTORE_AGREEMENTS; i++) {
+      server.script.policyAnswers.push(policyAnswer('p2', [revised(orders(false), 2)], undefined));
+    }
+    await warnings(async () => {
+      for (let i = 0; i < RESTORE_AGREEMENTS - 1; i++) {
+        await pep.pullNow();
+        assert.equal(pep.status().syncToken, 'p5');
+        assert.equal(await permitsRead(pep), true);
+      }
+      assert.equal(headerOf(server.seen('/xacml/pep/policies').at(-1)!, 'If-None-Match'), '"p5"');
+      await pep.pullNow();
+    });
+    assert.equal(pep.status().syncToken, 'p2');
+    assert.equal(await permitsRead(pep), false);
+    await server.close();
   });
 
   // -- concurrency ---------------------------------------------------------

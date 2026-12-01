@@ -37,7 +37,32 @@ export interface Held {
   revision: number | undefined;
   /** Per document (by name): the copy held and the highest revision seen for it. */
   documents: Map<string, HeldDocument>;
+  /**
+   * The run of answers in a row that went back below this set, or undefined
+   * when the last one did not. It lives on the set it is weighed against, so
+   * counting it and adopting a lowered revision happen in the same
+   * synchronous weigh-and-install as every other pull.
+   */
+  regression?: Regression;
 }
+
+/** Consecutive answers that went back: the lower revision they agree on, their sync token, and how many in a row. */
+export interface Regression {
+  revision: number | undefined;
+  token: string;
+  count: number;
+}
+
+/**
+ * How many answers in a row must agree on the same LOWER revision and the
+ * same sync token before local mode believes the service went back (a
+ * database restore, or a memory-store server restarting its numbering) and
+ * installs that set. Pulls run one at a time, so a node lagging behind
+ * another can leave at most one stale answer between newer ones; three in a
+ * row that agree are the service itself, and the held set would otherwise be
+ * enforced forever.
+ */
+export const RESTORE_AGREEMENTS = 3;
 
 export interface HeldDocument {
   row: PolicyDocument;
@@ -66,12 +91,17 @@ export interface Fetched {
  * The outcome of weighing a `Fetched` against one held set. `fresh` is what
  * to install in its place, or undefined to keep it. `changed` is true when
  * the policies or the catalogue changed; a revision a 304 raised is not a
- * change. `refused` names an older set that was discarded.
+ * change. `refused` names an older set that was discarded, and
+ * `refusalStarted` says it is the first of a run that agree (the one to
+ * warn about). `adopted` names a lowered revision taken after
+ * `RESTORE_AGREEMENTS` of them.
  */
 export interface Settled {
   changed: boolean;
   fresh: Held | undefined;
   refused?: string;
+  refusalStarted?: boolean;
+  adopted?: string;
   unavailable?: { retryAfterS: number | undefined };
 }
 
@@ -175,6 +205,18 @@ export async function fetchPull(
  * highest revision seen. A server that sends no revision is followed by its
  * token alone, as before revisions, and never lowers the one held. A set
  * that does not compile keeps the one held.
+ *
+ * The service's revision can go DOWN for real: a database restored from a
+ * backup rolls the counter back with the policies, and a memory-store server
+ * starts numbering again when it restarts. So:
+ *
+ * - a full pull (one that sent no sync token) is authoritative: what it
+ *   answers is installed whatever its revision, and its revisions replace the
+ *   held ones;
+ * - `RESTORE_AGREEMENTS` answers in a row that go back to the same revision
+ *   under the same token are the service, not a lagging node: the last of
+ *   them is installed as a full pull is, or, for a 304, the held revision is
+ *   lowered to it. Any other answer ends the run.
  */
 export function settle(fetched: Fetched, held: Held | undefined): Settled {
   const answer = fetched.policies;
@@ -183,43 +225,143 @@ export function settle(fetched: Fetched, held: Held | undefined): Settled {
     throw new PepError('policy', 'the first pull did not answer a policy set and a catalogue');
   }
   let refused: string | undefined;
+  let refusalStarted = false;
+  let adopted: string | undefined;
   let next: Held | undefined = held;
   let changed = false;
-  if (answer.kind === 'set') {
-    const heldRevision = held?.revision;
-    if (held && heldRevision !== undefined && answer.revision !== undefined && answer.revision < heldRevision) {
-      refused = `an older policy set (revision ${answer.revision}, below the ${heldRevision} held) was discarded`;
-    } else if (held && answer.revision !== undefined && answer.revision === heldRevision && answer.token === held.policyToken) {
+  if (answer.kind === 'set' && (!held || answer.askedToken === undefined)) {
+    // A full pull: nothing was asked about, so nothing is compared.
+    next = install(answer, held, { authoritative: true });
+    changed = true;
+  } else if (answer.kind === 'set' && held) {
+    const wentBack = wentBackFrom(answer, held);
+    if (wentBack !== undefined) {
+      const run = runOf(held, answer.revision, answer.token);
+      if (run.count >= RESTORE_AGREEMENTS) {
+        next = install(answer, held, { authoritative: true });
+        changed = true;
+        adopted =
+          `the service went back to policy revision ${shown(answer.revision)} (from ${shown(held.revision)}), ` +
+          `answered ${run.count} times in a row; its set is installed`;
+      } else {
+        refused = wentBack;
+        refusalStarted = run.count === 1;
+        if (answer.revision !== undefined && held.revision !== undefined) {
+          next = { ...held, regression: run };
+        } else {
+          // A server sending per-document revisions only: the set is taken
+          // with the newer copies held, and the held sync token is kept so
+          // the next pull asks the same question and the run can reach its
+          // count.
+          next = { ...install(answer, held, { authoritative: false, keepToken: true }), regression: run };
+          changed = true;
+        }
+      }
+    } else if (answer.revision !== undefined && answer.revision === held.revision && answer.token === held.policyToken) {
       // The set held, answered again: nothing to install.
+      if (held.regression) next = withoutRegression(held);
     } else {
-      next = install(answer, held);
+      next = install(answer, held, { authoritative: false });
       changed = true;
     }
-  } else if (
-    held &&
-    answer.revision !== undefined &&
-    answer.askedToken === held.policyToken &&
-    (held.revision === undefined || answer.revision > held.revision)
-  ) {
-    // A 304 about the token held: the set did not move, and the repository
-    // is at this revision now. One about a token no longer held says
-    // nothing about the set that is.
-    next = { ...held, revision: answer.revision };
+  } else if (answer.kind === 'unchanged' && held && answer.askedToken === held.policyToken) {
+    // A 304 about the token held: the set did not move. One about a token no
+    // longer held says nothing about the set that is.
+    if (answer.revision !== undefined && held.revision !== undefined && answer.revision < held.revision) {
+      const run = runOf(held, answer.revision, answer.askedToken ?? '');
+      if (run.count >= RESTORE_AGREEMENTS) {
+        next = loweredTo(held, answer.revision);
+        adopted =
+          `the service went back to policy revision ${answer.revision} (from ${held.revision}) with the set ` +
+          `unchanged, answered ${run.count} times in a row; the held revision is lowered`;
+      } else {
+        refused = `a 304 at policy revision ${answer.revision}, below the ${held.revision} held, was not followed`;
+        refusalStarted = run.count === 1;
+        next = { ...held, regression: run };
+      }
+    } else if (answer.revision !== undefined && (held.revision === undefined || answer.revision > held.revision)) {
+      next = { ...withoutRegression(held), revision: answer.revision };
+    } else if (held.regression) {
+      next = withoutRegression(held);
+    }
   }
   if (fetched.catalogue) {
     next = { ...next!, catalogue: fetched.catalogue.catalogue, catalogueToken: fetched.catalogue.token };
     changed = true;
   }
   const out: Settled = { changed, fresh: next === held ? undefined : next };
-  if (refused !== undefined) out.refused = refused;
+  if (refused !== undefined) {
+    out.refused = refused;
+    out.refusalStarted = refusalStarted;
+  }
+  if (adopted !== undefined) out.adopted = adopted;
   return out;
 }
 
-function install(answer: Extract<PolicyAnswer, { kind: 'set' }>, held: Held | undefined): Held {
+/**
+ * Why a set is older than the one held, or undefined when it is not: its
+ * revision is lower, or, from a server that numbers only the documents, a
+ * document comes at a lower revision than the copy held.
+ */
+function wentBackFrom(answer: Extract<PolicyAnswer, { kind: 'set' }>, held: Held): string | undefined {
+  if (answer.revision !== undefined && held.revision !== undefined) {
+    return answer.revision < held.revision
+      ? `an older policy set (revision ${answer.revision}, below the ${held.revision} held) was discarded`
+      : undefined;
+  }
+  if (answer.revision !== undefined) return undefined;
+  for (const { key, revision } of answer.rows) {
+    const before = held.documents.get(key);
+    if (before?.revision !== undefined && revision !== undefined && revision < before.revision) {
+      return `an older copy of policy ${key} (revision ${revision}, below the ${before.revision} held) was not taken`;
+    }
+  }
+  return undefined;
+}
+
+/** The run of answers that went back, with this one counted. */
+function runOf(held: Held, revision: number | undefined, token: string): Regression {
+  const before = held.regression;
+  if (before && before.revision === revision && before.token === token) return { revision, token, count: before.count + 1 };
+  return { revision, token, count: 1 };
+}
+
+function withoutRegression(held: Held): Held {
+  const { regression: _ended, ...rest } = held;
+  return rest;
+}
+
+/**
+ * The same set at a lowered repository revision. The documents' revisions
+ * came from the numbering the service left, so they are forgotten rather
+ * than compared with the new one; the next set names them again.
+ */
+function loweredTo(held: Held, revision: number): Held {
+  const documents = new Map<string, HeldDocument>();
+  for (const [key, document] of held.documents) documents.set(key, { row: document.row, revision: undefined });
+  return { ...withoutRegression(held), revision, documents };
+}
+
+function shown(revision: number | undefined): string {
+  return revision === undefined ? 'none' : String(revision);
+}
+
+/**
+ * The set to hold after this answer. Authoritative (a full pull, or a run
+ * that went back), it is the server's set at the server's revisions;
+ * otherwise each document keeps the copy with the higher revision and the
+ * repository revision never goes down. `keepToken` keeps the held sync
+ * token, so the next pull asks again.
+ */
+function install(
+  answer: Extract<PolicyAnswer, { kind: 'set' }>,
+  held: Held | undefined,
+  how: { authoritative: boolean; keepToken?: boolean },
+): Held {
   const documents = new Map<string, HeldDocument>();
   const rows: PolicyDocument[] = [];
   for (const { key, row, revision } of answer.rows) {
-    const before = held?.documents.get(key);
+    const before = how.authoritative ? undefined : held?.documents.get(key);
     let kept = row;
     let highest = revision;
     if (before && before.revision !== undefined) {
@@ -240,12 +382,14 @@ function install(answer: Extract<PolicyAnswer, { kind: 'set' }>, held: Held | un
     throw new PepError('policy', `the pulled set does not compile: ${error instanceof Error ? error.message : error}`);
   }
   let revision = answer.revision;
-  if (held?.revision !== undefined && (revision === undefined || held.revision > revision)) revision = held.revision;
+  if (!how.authoritative && held?.revision !== undefined && (revision === undefined || held.revision > revision)) {
+    revision = held.revision;
+  }
   return {
     policies: compiled,
     // The caller sets a fresh catalogue on top; the first pull always has one.
     catalogue: held?.catalogue as Catalogue,
-    policyToken: answer.token,
+    policyToken: how.keepToken && held ? held.policyToken : answer.token,
     catalogueToken: held?.catalogueToken ?? '',
     subjectDesignators: compiled.designators(ACCESS_SUBJECT),
     revision,
