@@ -75,6 +75,13 @@ export interface Script {
   heartbeatCurrent: boolean;
   policies: Json[];
   policyToken: string;
+  /** The repository revision (iya-sts #2352); undefined is a server from before revisions. */
+  policyRevision: number | undefined;
+  /**
+   * Answers to the policy pull taken before the script's own, one per pull:
+   * a node that lags, a 503 while a revision is being assigned.
+   */
+  policyAnswers: Scripted[];
   catalogueRows: Json[];
   catalogueToken: string;
   obligationsProfile: boolean;
@@ -101,6 +108,8 @@ export function defaultScript(): Script {
     heartbeatCurrent: true,
     policies: [],
     policyToken: 'p1',
+    policyRevision: undefined,
+    policyAnswers: [],
     catalogueRows: [],
     catalogueToken: 'c1',
     obligationsProfile: false,
@@ -229,9 +238,13 @@ function answer(
     });
   }
   if (request.method === 'GET' && path === '/xacml/pep/policies') {
+    const scripted = script.policyAnswers.shift();
+    if (scripted && scripted.status === 304) return { status: 304, body: '', headers: scripted.headers };
+    if (scripted) return json(scripted.status, scripted.value, scripted.headers);
     const etag = `"${script.policyToken}"`;
-    if (headerOf(request, 'If-None-Match') === etag) return { status: 304, body: '', headers: [['ETag', etag]] };
-    return json(200, { syncToken: script.policyToken, root: 'root', policies: script.policies, withheld: [], note: '' }, [['ETag', etag]]);
+    const revised: [string, string][] = script.policyRevision === undefined ? [] : [['Policy-Revision', String(script.policyRevision)]];
+    if (headerOf(request, 'If-None-Match') === etag) return { status: 304, body: '', headers: [['ETag', etag], ...revised] };
+    return json(200, policySet(script.policyToken, script.policies, script.policyRevision), [['ETag', etag], ...revised]);
   }
   if (request.method === 'GET' && path === '/xacml/pep/authzen-catalogue') {
     const etag = `"${script.catalogueToken}"`;
@@ -284,6 +297,25 @@ function answer(
     return json(200, { acknowledged: seq, recorded: 1, duplicates: 0, ignored: 0, recording: true });
   }
   return json(404, { error: 'not_found' });
+}
+
+/** The body of a 200 to the policy pull; revision undefined is a server from before revisions. */
+export function policySet(token: string, policies: Json[], revision: number | undefined): Json {
+  const body: { [key: string]: Json } = { syncToken: token, root: 'root', policies, withheld: [], note: '' };
+  if (revision !== undefined) body['revision'] = revision;
+  return body;
+}
+
+/** A scripted 200 to the policy pull, with the ETag and Policy-Revision headers a server sends. */
+export function policyAnswer(token: string, policies: Json[], revision: number | undefined): Scripted {
+  const headers: [string, string][] = [['ETag', `"${token}"`]];
+  if (revision !== undefined) headers.push(['Policy-Revision', String(revision)]);
+  return { status: 200, value: policySet(token, policies, revision), headers };
+}
+
+/** A policy row carrying the revision at which it last changed. */
+export function revised(row: { [key: string]: Json }, revision: number): { [key: string]: Json } {
+  return { ...row, revision };
 }
 
 export function keyFile(tag: string): string {

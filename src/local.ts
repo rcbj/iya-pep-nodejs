@@ -15,7 +15,8 @@ import {
   type Resolver,
 } from './engine/engine.ts';
 import { PepError } from './error.ts';
-import { asBool, asObject, asString, isObject, type Json } from './json.ts';
+import { asBool, asObject, asString, asUint, isObject, type Json } from './json.ts';
+import type { Answer } from './http.ts';
 import { parseDocument, textOf, type XmlElement } from './engine/xml.ts';
 
 const PIP_NS = 'urn:sts:xacml:pip:1.0';
@@ -25,16 +26,57 @@ const SUBJECT_KIND = 'urn:sts:xacml:subject-kind';
 /** The service refuses more designators than this in one PIP query. */
 export const MAX_DESIGNATORS = 50;
 
-/** What a `local` PEP holds. */
+/** What a `local` PEP holds. Replaced, never changed in place. */
 export interface Held {
   policies: Policies;
   catalogue: Catalogue;
   policyToken: string;
   catalogueToken: string;
   subjectDesignators: Designator[];
+  /** The repository revision of the set (iya-sts #2352); undefined from a server that sends none. */
+  revision: number | undefined;
+  /** Per document (by name): the copy held and the highest revision seen for it. */
+  documents: Map<string, HeldDocument>;
 }
 
-export type Pulled = 'unchanged' | 'changed';
+export interface HeldDocument {
+  row: PolicyDocument;
+  revision: number | undefined;
+}
+
+/** What the policy pull answered, before it is weighed against what is held. */
+export type PolicyAnswer =
+  | { kind: 'set'; askedToken: string | undefined; token: string; revision: number | undefined; rows: KeyedRow[] }
+  | { kind: 'unchanged'; askedToken: string | undefined; revision: number | undefined }
+  | { kind: 'unavailable'; retryAfterS: number | undefined };
+
+interface KeyedRow {
+  key: string;
+  row: PolicyDocument;
+  revision: number | undefined;
+}
+
+/** Both answers of one pull. `catalogue` is undefined when it did not change. */
+export interface Fetched {
+  policies: PolicyAnswer;
+  catalogue: { catalogue: Catalogue; token: string } | undefined;
+}
+
+/**
+ * The outcome of weighing a `Fetched` against one held set. `fresh` is what
+ * to install in its place, or undefined to keep it. `changed` is true when
+ * the policies or the catalogue changed; a revision a 304 raised is not a
+ * change. `refused` names an older set that was discarded.
+ */
+export interface Settled {
+  changed: boolean;
+  fresh: Held | undefined;
+  refused?: string;
+  unavailable?: { retryAfterS: number | undefined };
+}
+
+const MAX_REVISION = Number.MAX_SAFE_INTEGER;
+const MAX_RETRY_AFTER_S = 86_400;
 
 function quoted(token: string): string {
   return `"${token}"`;
@@ -47,29 +89,56 @@ function unquote(etag: string): string {
   return text;
 }
 
+/** A revision: a non-negative integer of at most 2^53 - 1; anything else is none. */
+function revisionOf(value: Json | undefined): number | undefined {
+  const number = asUint(value);
+  return number === undefined || number > MAX_REVISION ? undefined : number;
+}
+
+function revisionHeader(answer: Answer): number | undefined {
+  const text = answer.header('policy-revision')?.trim();
+  if (text === undefined || !/^[0-9]{1,16}$/.test(text)) return undefined;
+  return revisionOf(Number(text));
+}
+
+/** Retry-After in seconds; an HTTP date or anything unreadable is undefined. */
+function retryAfter(answer: Answer): number | undefined {
+  const text = answer.header('retry-after')?.trim();
+  if (text === undefined || !/^[0-9]{1,9}$/.test(text)) return undefined;
+  return Math.min(Number(text), MAX_RETRY_AFTER_S);
+}
+
 /**
- * Pulls the policies and the catalogue, and compiles. `held` is what is held
- * now. A set that does not compile keeps the one held.
+ * Asks for the policies and the catalogue, conditionally on `held`. It
+ * installs nothing: `settle()` weighs the answers against the set held when
+ * they arrive, which may not be the one asked about.
  */
-export async function pull(
+export async function fetchPull(
   credential: Credential,
   serviceBase: string,
   name: string,
   held: Held | undefined,
-): Promise<{ pulled: Pulled; fresh: Held | undefined }> {
+): Promise<Fetched> {
   const policiesUrl = `${serviceBase}/xacml/pep/policies?scope=bound-application&pep=${encodeURIComponent(name)}`;
   const catalogueUrl = `${serviceBase}/xacml/pep/authzen-catalogue`;
   const etag = (token: string | undefined): [string, string][] =>
     token && token.length > 0 ? [['If-None-Match', quoted(token)]] : [];
 
-  const policyAnswer = await credential.call('pep', 'GET', policiesUrl, 'application/json', etag(held?.policyToken));
-  let policies: { rows: PolicyDocument[]; token: string } | undefined;
-  if (policyAnswer.status === 304 && held) policies = undefined;
-  else if (policyAnswer.status === 200) {
+  const askedToken = held?.policyToken;
+  const policyAnswer = await credential.call('pep', 'GET', policiesUrl, 'application/json', etag(askedToken));
+  let policies: PolicyAnswer;
+  if (policyAnswer.status === 304 && held) {
+    policies = { kind: 'unchanged', askedToken, revision: revisionHeader(policyAnswer) };
+  } else if (policyAnswer.status === 200) {
     const json = policyAnswer.json();
     if (!isObject(json)) throw new PepError('policy', 'the policy pull is not JSON');
     const token = asString(json['syncToken']) ?? unquote(policyAnswer.etag);
-    policies = { rows: rowsOf(json), token };
+    const revision = revisionOf(json['revision']) ?? revisionHeader(policyAnswer);
+    policies = { kind: 'set', askedToken, token, revision, rows: rowsOf(json) };
+  } else if (policyAnswer.status === 503 && errorOf(policyAnswer.body) === 'temporarily_unavailable') {
+    // The repository changed and its revision is still being assigned:
+    // nothing is wrong with what is held. Keep it and ask again soon.
+    return { policies: { kind: 'unavailable', retryAfterS: retryAfter(policyAnswer) }, catalogue: undefined };
   } else throw refusal('the policy pull', policyAnswer.status, policyAnswer.body);
 
   const catalogueAnswer = await credential.call('pep', 'GET', catalogueUrl, 'application/json', etag(held?.catalogueToken));
@@ -88,32 +157,119 @@ export async function pull(
     }
     catalogue = { catalogue: parsed, token };
   } else throw refusal('the catalogue pull', catalogueAnswer.status, catalogueAnswer.body);
+  return { policies, catalogue };
+}
 
-  if (!policies && !catalogue) return { pulled: 'unchanged', fresh: undefined };
-  let compiled: Policies;
-  let policyToken: string;
-  if (policies) {
-    try {
-      compiled = Policies.compile(policies.rows);
-    } catch (error) {
-      throw new PepError('policy', `the pulled set does not compile: ${error instanceof Error ? error.message : error}`);
-    }
-    policyToken = policies.token;
-  } else {
-    compiled = held!.policies;
-    policyToken = held!.policyToken;
+/**
+ * Weighs a pull's answers against one held set: what to install, if
+ * anything. Synchronous, so the caller weighs against the set held at the
+ * moment it installs, with no await between the two.
+ *
+ * The rules (the repository revision, iya-sts #2352): a set whose revision
+ * is lower than the one held is discarded. One at the same revision under
+ * another token is installed and its token adopted: the service moves the
+ * token without a new revision for a change that alters no decision (a
+ * description, an orphan mark), and refusing it would strand the PEP on a
+ * stale token. A 304's Policy-Revision raises the held
+ * revision and never lowers it; each document keeps the copy with the
+ * highest revision seen. A server that sends no revision is followed by its
+ * token alone, as before revisions, and never lowers the one held. A set
+ * that does not compile keeps the one held.
+ */
+export function settle(fetched: Fetched, held: Held | undefined): Settled {
+  const answer = fetched.policies;
+  if (answer.kind === 'unavailable') return { changed: false, fresh: undefined, unavailable: { retryAfterS: answer.retryAfterS } };
+  if (!held && (answer.kind !== 'set' || !fetched.catalogue)) {
+    throw new PepError('policy', 'the first pull did not answer a policy set and a catalogue');
   }
-  const cataloguePair = catalogue ?? { catalogue: held!.catalogue, token: held!.catalogueToken };
+  let refused: string | undefined;
+  let next: Held | undefined = held;
+  let changed = false;
+  if (answer.kind === 'set') {
+    const heldRevision = held?.revision;
+    if (held && heldRevision !== undefined && answer.revision !== undefined && answer.revision < heldRevision) {
+      refused = `an older policy set (revision ${answer.revision}, below the ${heldRevision} held) was discarded`;
+    } else if (held && answer.revision !== undefined && answer.revision === heldRevision && answer.token === held.policyToken) {
+      // The set held, answered again: nothing to install.
+    } else {
+      next = install(answer, held);
+      changed = true;
+    }
+  } else if (
+    held &&
+    answer.revision !== undefined &&
+    answer.askedToken === held.policyToken &&
+    (held.revision === undefined || answer.revision > held.revision)
+  ) {
+    // A 304 about the token held: the set did not move, and the repository
+    // is at this revision now. One about a token no longer held says
+    // nothing about the set that is.
+    next = { ...held, revision: answer.revision };
+  }
+  if (fetched.catalogue) {
+    next = { ...next!, catalogue: fetched.catalogue.catalogue, catalogueToken: fetched.catalogue.token };
+    changed = true;
+  }
+  const out: Settled = { changed, fresh: next === held ? undefined : next };
+  if (refused !== undefined) out.refused = refused;
+  return out;
+}
+
+function install(answer: Extract<PolicyAnswer, { kind: 'set' }>, held: Held | undefined): Held {
+  const documents = new Map<string, HeldDocument>();
+  const rows: PolicyDocument[] = [];
+  for (const { key, row, revision } of answer.rows) {
+    const before = held?.documents.get(key);
+    let kept = row;
+    let highest = revision;
+    if (before && before.revision !== undefined) {
+      if (revision !== undefined && revision < before.revision) {
+        // An older copy of this document: keep the newer one held, with the
+        // root flag this set gives it.
+        kept = { ...before.row, isRoot: row.isRoot };
+      }
+      if (revision === undefined || revision < before.revision) highest = before.revision;
+    }
+    documents.set(key, { row: kept, revision: highest });
+    rows.push(kept);
+  }
+  let compiled: Policies;
+  try {
+    compiled = Policies.compile(rows);
+  } catch (error) {
+    throw new PepError('policy', `the pulled set does not compile: ${error instanceof Error ? error.message : error}`);
+  }
+  let revision = answer.revision;
+  if (held?.revision !== undefined && (revision === undefined || held.revision > revision)) revision = held.revision;
   return {
-    pulled: 'changed',
-    fresh: {
-      policies: compiled,
-      catalogue: cataloguePair.catalogue,
-      policyToken,
-      catalogueToken: cataloguePair.token,
-      subjectDesignators: compiled.designators(ACCESS_SUBJECT),
-    },
+    policies: compiled,
+    // The caller sets a fresh catalogue on top; the first pull always has one.
+    catalogue: held?.catalogue as Catalogue,
+    policyToken: answer.token,
+    catalogueToken: held?.catalogueToken ?? '',
+    subjectDesignators: compiled.designators(ACCESS_SUBJECT),
+    revision,
+    documents,
   };
+}
+
+/** `fetchPull()` and `settle()` against the same held set. */
+export async function pull(
+  credential: Credential,
+  serviceBase: string,
+  name: string,
+  held: Held | undefined,
+): Promise<Settled> {
+  return settle(await fetchPull(credential, serviceBase, name, held), held);
+}
+
+function errorOf(body: string): string {
+  try {
+    const json = JSON.parse(body) as Json;
+    return isObject(json) ? (asString(json['error']) ?? '') : '';
+  } catch {
+    return '';
+  }
 }
 
 function refusal(what: string, status: number, body: string): PepError {
@@ -128,20 +284,22 @@ function refusal(what: string, status: number, body: string): PepError {
   return new PepError('refused', `${what} answered ${status} ${error} ${description}`.trimEnd());
 }
 
-function rowsOf(json: { [key: string]: Json }): PolicyDocument[] {
+function rowsOf(json: { [key: string]: Json }): KeyedRow[] {
   const list = json['policies'];
   if (!Array.isArray(list)) throw new PepError('policy', 'the policy pull has no policies array');
-  const rows: PolicyDocument[] = list.map((row) => {
-    const object = isObject(row) ? row : {};
-    return {
+  const rows: KeyedRow[] = list.map((item) => {
+    const object = isObject(item) ? item : {};
+    const row: PolicyDocument = {
       policyId: asString(object['policyId']) ?? '',
       kind: asString(object['kind']) ?? '',
       version: asString(object['version']) ?? '',
       isRoot: asBool(object['isRoot']) === true,
       document: asString(object['document']) ?? '',
     };
+    const name = asString(object['name']);
+    return { key: name && name.length > 0 ? name : row.policyId, row, revision: revisionOf(object['revision']) };
   });
-  if (rows.filter((row) => row.isRoot).length !== 1) {
+  if (rows.filter((keyed) => keyed.row.isRoot).length !== 1) {
     const note = asString(json['rootNote']) ?? '';
     throw new PepError('policy', `the pulled set has no single root policy ${note}`.trimEnd());
   }
