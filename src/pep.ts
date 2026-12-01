@@ -18,7 +18,7 @@ import { PepError } from './error.ts';
 import { Client } from './http.ts';
 import { asObject, asString, isObject, type Json } from './json.ts';
 import { randomId } from './key.ts';
-import { decideLocal, pull as pullHeld, type Held } from './local.ts';
+import { decideLocal, fetchPull, settle, type Held } from './local.ts';
 import { rootOf } from './pep-util.ts';
 import { Records } from './records.ts';
 import { USER_AGENT } from './version.ts';
@@ -33,6 +33,8 @@ const RECORDS_INTERVAL_MS = 5_000;
 const KEY_CHECK_INTERVAL_MS = 30_000;
 const TICK_MS = 1_000;
 const REGISTER_RETRY_FIRST_MS = 2_000;
+/** A 503 temporarily_unavailable is asked again no sooner than this. */
+const RETRY_FLOOR_MS = 1_000;
 
 /** At most this many expired entries are dropped by one insert. */
 const SWEEP_ON_INSERT = 8;
@@ -50,6 +52,11 @@ export interface Status {
   holdsPolicy: boolean;
   policyCount: number;
   syncToken: string;
+  /**
+   * `local`: the repository revision of the set held (iya-sts #2352), or
+   * undefined when none is held or the server sends none. `central`: undefined.
+   */
+  policyRevision: number | undefined;
   decisions: number;
   allowed: number;
   refused: number;
@@ -160,7 +167,15 @@ export class Pep {
   private serviceFailing = false;
   private subjectRoots: { token: string; roots: Set<string> } = { token: '', roots: new Set() };
   private identity = '';
+  /**
+   * Replaced, never changed in place. A pull's answer is weighed against
+   * the set held at the moment it arrives and installed in the same
+   * synchronous step (no await between the compare and the install), so
+   * pulls finishing in either order end on the newer revision.
+   */
   private held: Held | undefined;
+  private refusalWarned = '';
+  private retryAt: number | undefined;
   private startedAt: number | undefined;
   private lastChangeAt: number | undefined;
   private lastPullAt: number | undefined;
@@ -313,6 +328,7 @@ export class Pep {
       holdsPolicy,
       policyCount,
       syncToken,
+      policyRevision: held?.revision,
       decisions,
       allowed: this.counters.allowed,
       refused: this.counters.refused,
@@ -460,6 +476,9 @@ export class Pep {
       body['syncToken'] = this.held.policyToken;
       body['policyCount'] = this.held.policies.len();
     }
+    // The repository revision held, or null for none: a PEP that reports
+    // one is current only at the token AND the revision.
+    if (this.config.mode === 'local') body['policyRevision'] = this.held?.revision ?? null;
     body['decisions'] = this.counters.decisions;
     body['allowed'] = this.counters.allowed;
     body['refused'] = this.counters.refused + this.counters.unavailable;
@@ -506,14 +525,35 @@ export class Pep {
 
   private async pullOnce(): Promise<boolean> {
     if (this.config.mode === 'local') {
-      const current = this.held;
-      const result = await pullHeld(this.credential, this.serviceBase(), this.config.name, current);
-      if (result.fresh) this.held = result.fresh;
-      return result.fresh !== undefined;
+      const fetched = await fetchPull(this.credential, this.serviceBase(), this.config.name, this.held);
+      // From here to the install there is no await: the answer is weighed
+      // against what is held now, whatever finished while it was in flight.
+      const weighed = settle(fetched, this.held);
+      if (weighed.fresh) this.held = weighed.fresh;
+      if (weighed.unavailable) this.retrySoon(weighed.unavailable.retryAfterS);
+      if (weighed.refused) this.warnRefused(weighed.refused);
+      return weighed.changed;
     }
     const fresh = await pullSubjectRoots(this.credential, this.serviceBase(), this.subjectRoots.token);
     if (fresh) this.subjectRoots = fresh;
     return fresh !== undefined;
+  }
+
+  /**
+   * A 503 temporarily_unavailable: pull again after Retry-After, or at the
+   * next poll if that is sooner, and never within a second.
+   */
+  private retrySoon(retryAfterS: number | undefined): void {
+    const period = this.pollPeriod();
+    const delay = retryAfterS === undefined ? period : Math.min(retryAfterS * 1000, period);
+    this.retryAt = Date.now() + Math.max(delay, RETRY_FLOOR_MS);
+  }
+
+  /** An older set was discarded and the held one kept. Not an error: warned once for each. */
+  private warnRefused(why: string): void {
+    if (why === this.refusalWarned) return;
+    this.refusalWarned = why;
+    process.emitWarning(`iya-pep ${this.config.name}: ${why}; the held set is kept`, { code: 'IYA_PEP_POLICY_REVISION' });
   }
 
   private async pullCounted(): Promise<boolean> {
@@ -576,6 +616,10 @@ export class Pep {
       }
       const period = this.pollPeriod();
       if (nextPull > now + period) nextPull = now + period;
+      if (this.retryAt !== undefined) {
+        if (this.retryAt < nextPull) nextPull = this.retryAt;
+        this.retryAt = undefined;
+      }
       let pullDue = pullAsked || now >= nextPull;
       if (now >= nextHeartbeat) {
         nextHeartbeat = now + this.config.heartbeatIntervalMs;

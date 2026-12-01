@@ -23,6 +23,13 @@ export class Answer {
   wwwAuthenticate = '';
   /** `ETag`, or empty. */
   etag = '';
+  /** Every response header, by lower-case name; several values joined with ", ". */
+  headers: { [name: string]: string } = {};
+
+  /** One response header by name in any case, or undefined. */
+  header(name: string): string | undefined {
+    return this.headers[name.toLowerCase()];
+  }
 
   json(): Json {
     try {
@@ -145,6 +152,9 @@ export class Client {
           answer.dpopNonce = headerFirst(res.headers['dpop-nonce']);
           answer.wwwAuthenticate = headerJoin(res.headers['www-authenticate']);
           answer.etag = headerFirst(res.headers['etag']);
+          for (const [name, value] of Object.entries(res.headers)) {
+            if (value !== undefined) answer.headers[name] = Array.isArray(value) ? value.join(', ') : value;
+          }
           answer.body = Buffer.concat(chunks).toString('utf8');
           resolve(answer);
         });

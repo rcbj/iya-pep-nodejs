@@ -11,6 +11,21 @@ It is the shared PEP for the Node.js authentication libraries: [`oidc-caep-risc`
 
 Both modes take the same AuthZEN-shaped request and give the same answer. `local` maps an evaluation through the catalogue exactly as the service does, and its engine is held to the service's conformance corpus.
 
+## Policy revisions (`local` mode)
+
+The service numbers every change to a realm's policy repository with a revision that only rises ([iya-sts #2352](https://github.com/rcbj/iya-sts/issues/2352)). The policy pull carries the repository's `revision`, a `revision` on each policy, and a `Policy-Revision` header on the 200 and on the 304. Two pulls can be answered by two nodes a moment apart, so the older answer can arrive second; `local` mode uses the revision to tell them apart.
+
+- **An older set is never installed.** A set whose `revision` is lower than the one held is discarded and the held set kept. This is not an error: a process warning (code `IYA_PEP_POLICY_REVISION`) is emitted once, and `status().lastError` and `pullFailures` do not change. A set at the held revision under a different sync token IS installed and its token adopted, since the service moves the token without a new revision for a change that alters no decision (a description, an orphan mark).
+- **Each document keeps its highest revision.** If a newer set carries a copy of a policy older than the copy held, the held copy is kept.
+- **A 304 raises the held revision** to its `Policy-Revision` when that is higher, and never lowers it.
+- **A 503 `temporarily_unavailable`** (the service is still numbering a change) is not an error either. The held set is kept, and the loop pulls again after `Retry-After`, or at the next poll if that is sooner, and never within one second.
+- **The heartbeat reports `policyRevision`**, the revision held, or `null` when none is held. A PEP that reports one is current only when it holds the service's sync token and its revision.
+- **`status().policyRevision`** is the revision held, read only, or `undefined`.
+- **A server that sends no revision** is followed by its sync token alone, exactly as before; `policyRevision` stays `undefined` and the heartbeat reports `null`.
+- **The compare and the install are one step.** A pull's answer is weighed against the set held when the answer arrives, and installed in the same synchronous step, with no `await` between them. A poll and a `pep-policies-changed` refresh resolving in either order end on the newer set.
+
+`central` mode pulls no policies, so none of this applies to it: it holds no revision, its heartbeat sends no `policyRevision`, and its Permit cache is dropped on a `pep-policies-changed` event as before. `local` mode has no Permit cache, so no cached Permit can outlive an install.
+
 ## Use
 
 ```ts
@@ -46,7 +61,7 @@ One `Pep` is shared by the whole application: create it once and call it from ev
 
 - **`decide()` may be called concurrently**, any number of times, for any subjects. Each call gets the answer for its own subject and access. Concurrent decisions share only the Permit cache, whose key is the whole evaluation.
 - **`onPolicyEvent()` may arrive at any time**, including while decisions are asking the service (see the Permit cache above).
-- **Pulls run one at a time, in the order asked.** A `pullNow()` while the loop is pulling waits for it and then pulls from what it installed, so an older policy or catalogue is never installed over a newer one.
+- **Pulls run one at a time, in the order asked.** A `pullNow()` while the loop is pulling waits for it and then pulls from what it installed, so an older policy or catalogue is never installed over a newer one; and each answer is weighed against the repository revision held when it arrives (see *Policy revisions*).
 - **`start()` and `stop()` run one at a time, in the order called**, from anywhere. Two starts register once and run one loop; a stop waits for a start under way and stops the loop it began; a start called during a stop starts again once the stop has finished. The PEP ends in the state of the last call, with at most one loop.
 - **What is per process:** the cache, the token, the counters and the loop belong to one `Pep` in one process. Several processes (a cluster, several containers) each run their own `Pep`; nothing is coordinated between them, so each must be handed the `pep-policies-changed` events itself.
 
@@ -98,6 +113,7 @@ What the suite holds, against stub services in process (no network beyond loopba
 - **`config`**: defaults, unknown members, and every refused value, including a `pdpUrl` with an empty query or fragment.
 - **`engine`**: designators found through references, conditions, variables and obligations; compile errors; a missing must-be-present attribute; nesting bounds.
 - **`local`**: nothing is permitted before the first pull; decisions in process and their records; claims through the catalogue; the PIP; conditional pulls; the signal nudge, polling and the stale heartbeat; a set that does not compile keeps the one held; the status.
+- **`policy revisions`**: an older set refused and the held set kept; an equal revision under a new token installed; a newer one installed; a 304's `Policy-Revision` raising and never lowering; each document's highest revision kept; a server with no revisions as before; the heartbeat's `policyRevision`; a 503 with `Retry-After`; and the concurrency cases: two pulls in flight answered N and N - 1 and released out of order, barrier-started `pullNow()` calls over 60 rounds, and pulls racing decides over 64 out-of-order revisions.
 - **`central`**: the DPoP-bound self-assertion per audience with its nonce retries, the evaluation, registration and heartbeat, key rotation, and the Permit cache dropped by a failure.
 - **`faults`**: a dripping server is cut off at `timeoutMs` and is `Unavailable`; a fault while mapping an evaluation is never a Deny, and a refusal still is.
 - **`lifecycle`**: a `stop` during `start`, concurrent starts, and a start after a stop run exactly one loop.
