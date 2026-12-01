@@ -174,7 +174,6 @@ export class Pep {
    * pulls finishing in either order end on the newer revision.
    */
   private held: Held | undefined;
-  private refusalWarned = '';
   private retryAt: number | undefined;
   private startedAt: number | undefined;
   private lastChangeAt: number | undefined;
@@ -531,7 +530,10 @@ export class Pep {
       const weighed = settle(fetched, this.held);
       if (weighed.fresh) this.held = weighed.fresh;
       if (weighed.unavailable) this.retrySoon(weighed.unavailable.retryAfterS);
-      if (weighed.refused) this.warnRefused(weighed.refused);
+      if (weighed.refused && weighed.refusalStarted) this.warnRefused(weighed.refused);
+      if (weighed.adopted) {
+        process.emitWarning(`iya-pep ${this.config.name}: ${weighed.adopted}`, { code: 'IYA_PEP_POLICY_REVISION' });
+      }
       return weighed.changed;
     }
     const fresh = await pullSubjectRoots(this.credential, this.serviceBase(), this.subjectRoots.token);
@@ -549,10 +551,12 @@ export class Pep {
     this.retryAt = Date.now() + Math.max(delay, RETRY_FLOOR_MS);
   }
 
-  /** An older set was discarded and the held one kept. Not an error: warned once for each. */
+  /**
+   * An older set was discarded and the held one kept. Not an error: warned
+   * when a run of answers going back to one revision and token starts, not
+   * on every poll of it.
+   */
   private warnRefused(why: string): void {
-    if (why === this.refusalWarned) return;
-    this.refusalWarned = why;
     process.emitWarning(`iya-pep ${this.config.name}: ${why}; the held set is kept`, { code: 'IYA_PEP_POLICY_REVISION' });
   }
 
