@@ -161,7 +161,7 @@ jobs:
           else:
               message = parsed.get("message") or parsed.get("error") or body[:180].decode("utf-8", "replace")
           print(f"oidc exchange {code}: {redact(str(message))}")
-          if code != 200 or not parsed.get("token"):
+          if not str(code).startswith("2") or not parsed.get("token"):
               raise SystemExit(1)
           PY
           npm ci
