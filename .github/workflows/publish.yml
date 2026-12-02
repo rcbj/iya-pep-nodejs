@@ -13,6 +13,7 @@ permissions:
 
 # One release at a time: each reads the version the one before it took.
 # A re-run that stays queued does not start this job. A new commit on main does.
+# npm matches publish.yml and the environment name npm.
 concurrency:
   group: npm-release
   cancel-in-progress: false
