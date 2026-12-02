@@ -78,7 +78,6 @@ jobs:
         if: steps.decide.outputs.release == 'true'
         env:
           VERSION: ${{ steps.decide.outputs.version }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -eu
           python3 .github/scripts/release_decision.py stamp npm "$VERSION"
