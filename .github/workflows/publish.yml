@@ -62,6 +62,7 @@ jobs:
                 --jq "if .base.ref == \"main\" and .merged_at != null and .merge_commit_sha == \"${SHA}\" then 1 else 0 end")
             fi
           fi
+          echo "publish gate count=${count:-0} pull=${num:-none}"
           if [ "${count:-0}" = "0" ]; then
             echo "This commit on main did not come from a merged pull request."
             echo "publish=false" >> "$GITHUB_OUTPUT"
