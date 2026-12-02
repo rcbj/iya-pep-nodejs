@@ -46,16 +46,23 @@ jobs:
           count=$(gh api \
             -H "Accept: application/vnd.github+json" \
             "repos/${GITHUB_REPOSITORY}/commits/${SHA}/pulls" \
-            --jq '[.[] | select(.base.ref == "main" and .merged_at != null)] | length')
-          # That commit lookup stays empty for a new merge. The closed pull
-          # request still records this merge commit.
-          if [ "$count" = "0" ]; then
-            count=$(gh api \
+            --jq '[.[] | select(.base.ref == "main" and .merged_at != null)] | length' \
+            || true)
+          # That commit lookup stays empty for a new merge. Read the pull
+          # request number from the merge commit instead of listing every pull.
+          if [ "${count:-0}" = "0" ]; then
+            num=$(gh api \
               -H "Accept: application/vnd.github+json" \
-              "repos/${GITHUB_REPOSITORY}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100" \
-              --jq "[.[] | select(.merge_commit_sha == \"${SHA}\" and .merged_at != null)] | length")
+              "repos/${GITHUB_REPOSITORY}/commits/${SHA}" \
+              --jq .commit.message | sed -n 's/^Merge pull request #\([0-9][0-9]*\) .*/\1/p')
+            if [ -n "${num}" ]; then
+              count=$(gh api \
+                -H "Accept: application/vnd.github+json" \
+                "repos/${GITHUB_REPOSITORY}/pulls/${num}" \
+                --jq "if .base.ref == \"main\" and .merged_at != null and .merge_commit_sha == \"${SHA}\" then 1 else 0 end")
+            fi
           fi
-          if [ "$count" = "0" ]; then
+          if [ "${count:-0}" = "0" ]; then
             echo "This commit on main did not come from a merged pull request."
             echo "publish=false" >> "$GITHUB_OUTPUT"
           else
