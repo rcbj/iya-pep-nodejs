@@ -83,6 +83,69 @@ jobs:
           set -eu
           python3 .github/scripts/release_decision.py stamp npm "$VERSION"
           unset NODE_AUTH_TOKEN
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "GitHub did not provide an OIDC token request." >&2
+            exit 1
+          fi
+          # npm hides a rejected exchange. Print the claims and the registry
+          # message, then publish only when the exchange returns a token.
+          # Do not print the GitHub request token, the JWT, or the npm token.
+          python3 - <<'PY'
+          import base64, json, os, re, sys, urllib.error, urllib.request
+          from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+          def redact(text):
+              text = re.sub(r"eyJ[A-Za-z0-9_-]{10,}", "[redacted]", text)
+              return re.sub(r"npm_[A-Za-z0-9]+", "[redacted]", text)
+
+          parts = urlparse(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
+          query = parse_qsl(parts.query, keep_blank_values=True)
+          query.append(("audience", "npm:registry.npmjs.org"))
+          url = urlunparse(parts._replace(query=urlencode(query)))
+          request = urllib.request.Request(
+              url,
+              headers={
+                  "Accept": "application/json",
+                  "Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+              },
+          )
+          try:
+              with urllib.request.urlopen(request) as response:
+                  raw = json.load(response)["value"]
+          except urllib.error.HTTPError as error:
+              print(f"GitHub id token request failed: HTTP {error.code}", file=sys.stderr)
+              raise SystemExit(1)
+          payload = raw.split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+          data = json.loads(base64.urlsafe_b64decode(payload))
+          keep = (
+              "sub", "aud", "repository", "repository_owner", "workflow",
+              "workflow_ref", "job_workflow_ref", "environment", "ref",
+              "event_name", "repository_visibility",
+          )
+          print(json.dumps({key: data.get(key) for key in keep}, indent=2))
+          exchange = urllib.request.Request(
+              "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/iya-pep",
+              method="POST",
+              headers={"Accept": "application/json", "Authorization": "Bearer " + raw},
+          )
+          try:
+              with urllib.request.urlopen(exchange) as response:
+                  body, code = response.read(), response.status
+          except urllib.error.HTTPError as error:
+              body, code = error.read(), error.code
+          try:
+              parsed = json.loads(body)
+          except json.JSONDecodeError:
+              parsed = {}
+          if parsed.get("token"):
+              message = "ok"
+          else:
+              message = parsed.get("message") or parsed.get("error") or body[:180].decode("utf-8", "replace")
+          print(f"oidc exchange {code}: {redact(str(message))}")
+          if code != 200 or not parsed.get("token"):
+              raise SystemExit(1)
+          PY
           npm ci
           npm publish --access public --provenance
 
