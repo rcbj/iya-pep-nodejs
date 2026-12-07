@@ -88,7 +88,7 @@ jobs:
 
       # registry-url makes setup-node set NODE_AUTH_TOKEN to a placeholder.
       # A set token makes npm skip the trusted publisher.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: steps.decide.outputs.release == 'true'
         with:
           node-version: 24.22.1
