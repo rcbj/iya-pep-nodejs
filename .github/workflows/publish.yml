@@ -86,12 +86,16 @@ jobs:
         run: |
           python3 .github/scripts/release_decision.py decide npm iya-pep "$SHA" src package.json VERSION ':(exclude)src/test' ':(exclude)test'
 
-      # registry-url makes setup-node set NODE_AUTH_TOKEN to a placeholder.
-      # A set token makes npm skip the trusted publisher.
+      # No registry-url: it writes an .npmrc that reads NODE_AUTH_TOKEN, and
+      # a set token makes npm skip the trusted publisher. setup-node v7 no
+      # longer exports a placeholder token, and the publish step still unsets
+      # it. package-manager-cache stays off so this job, which holds the
+      # id-token permission, never restores a cache another run wrote.
       - uses: actions/setup-node@v7
         if: steps.decide.outputs.release == 'true'
         with:
           node-version: 24.22.1
+          package-manager-cache: false
 
       - name: Publish to npm
         if: steps.decide.outputs.release == 'true'
