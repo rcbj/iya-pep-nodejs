@@ -106,7 +106,7 @@ A legal `0` stays `0`. A configuration that fails these checks is a `PepError` w
 docker build --target test .
 ```
 
-Do not run the suite on the host. The tests run on Node 24. The image is `node:24.22.1-alpine`. This is a server library; it does not run in a browser.
+Do not run the suite on the host. The image is `node:26.13.1-alpine`, and CI runs the same suite in `node:24.8.0-alpine` too. The package needs Node.js 24.8 or later (`engines`: `>=24.8.0`), the same floor as the libraries that depend on it. This is a server library; it does not run in a browser.
 
 What the suite holds, against stub services in process (no network beyond loopback):
 
