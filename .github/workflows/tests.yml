@@ -18,12 +18,13 @@ jobs:
       - run: docker build --target test .
 
   floor:
-    name: Library tests on Node 24.8.0 (the engines floor)
+    name: Library tests on Node 24.22.1 (the engines floor)
     runs-on: ubuntu-latest
     steps:
       - name: Check out
         uses: actions/checkout@v7
       - name: Unit suite on the oldest Node.js the engines field allows
-        # The same test stage, its node:*-alpine base swapped for node:24.8.0-alpine, so the floor
-        # stays proven. It is the floor of the client libraries that depend on iya-pep.
-        run: sed -E 's/^FROM node:[0-9.]+-alpine/FROM node:24.8.0-alpine/' Dockerfile | docker build --target test -f - .
+        # The same test stage, its node:*-alpine base swapped for node:24.22.1-alpine, so the floor
+        # stays proven. 24.22.1 is the HTTP2Shell fix (CVE-2026-111497), the same floor as the client
+        # libraries that depend on iya-pep.
+        run: sed -E 's/^FROM node:[0-9.]+-alpine/FROM node:24.22.1-alpine/' Dockerfile | docker build --target test -f - .
