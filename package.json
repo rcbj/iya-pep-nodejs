@@ -37,12 +37,12 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "publishConfig": {
     "access": "public"
   },
   "dependencies": {
-    "re2js": "2.10.0"
+    "re2js": "2.11.0"
   }
 }
