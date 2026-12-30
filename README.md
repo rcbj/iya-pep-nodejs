@@ -75,6 +75,12 @@ The PEP has a key of its own: EC P-256, or RSA of 2048 bits or more. With it, th
 
 The key is certified, and the PEP bound to its application, with iya-sts's `issue-pep-credential`. `keyThumbprint()` lets the host library refuse a configuration where the PEP's key is one of its own. `reloadKey()` reads a rotated key at once; otherwise the file is checked every 30 s.
 
+### Signatures it makes and verifies
+
+The PEP signs its self-assertion and its DPoP proofs with ES256 or RS256, by the kind of key. It has no post-quantum algorithm: an ML-DSA or composite key is refused as a configuration error.
+
+It verifies no signature itself. The service answers it over TLS, whose server certificate is checked, and it treats its access token as opaque. The host library verifies the signal stream before it calls the PEP. So the realm may sign its tokens in any algorithm, post-quantum ones included, without a change here.
+
 ## Configuration
 
 `fromJson(section, defaultPdpUrl, defaultApplication)` reads a library's `pep` section; `pepConfig()` builds the same object in code. The members, defaults and checks match the Rust package's. An unknown member is refused, and so is a value of the wrong type.
@@ -106,7 +112,7 @@ A legal `0` stays `0`. A configuration that fails these checks is a `PepError` w
 docker build --target test .
 ```
 
-Do not run the suite on the host. The tests run on Node 24. The image is `node:24.22.1-alpine`. This is a server library; it does not run in a browser.
+Do not run the suite on the host. The image is `node:26.13.1-alpine`, and CI runs the same suite in `node:24.22.1-alpine` too. The package needs Node.js 24.22.1 or later (`engines`: `>=24.22.1`), the release that fixes HTTP2Shell (CVE-2026-111497) and the same floor as the libraries that depend on it. This is a server library; it does not run in a browser.
 
 What the suite holds, against stub services in process (no network beyond loopback):
 
